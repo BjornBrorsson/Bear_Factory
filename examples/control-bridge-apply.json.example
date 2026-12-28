@@ -1,0 +1,12 @@
+{
+  "spoolDir":"/path/to/private/bridge-verified",
+  "resultDir":"/path/to/private/bridge-results",
+  "spoolOwnerUid":0,
+  "actorIds":[10002],
+  "repositories":["example-org/example-app"],
+  "snapshotFile":"/path/to/private/portfolio-snapshot.json",
+  "inboxRoot":"/path/to/private/inbox",
+  "publishQueue":"/path/to/private/publish-queue",
+  "publishResults":"/path/to/private/publish-results",
+  "maxSnapshotAgeMinutes":60
+}

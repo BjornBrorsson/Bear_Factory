@@ -9,6 +9,7 @@ import { TicketPublishQueue } from './ticketPublisher';
 import { readTicketDetail } from './ticketDetails';
 import { TicketActionStore, assignableAgents } from './ticketActions';
 import { readTicketTriage, TicketTriage } from './ticketTriage';
+import { readExecutionJobs } from './jobVisibility';
 import { FactoryAccessVerifier, FactoryDraftStore, readControlConfig, readMachineControlConfig, readControlJson, KeyFetcher } from './factoryControl';
 
 export interface FactoryDashboardOptions {
@@ -16,6 +17,8 @@ export interface FactoryDashboardOptions {
   boardPaths?: string[];
   snapshotFile?: string;
   capacityFile?: string;
+  jobDirectory?: string;
+  codeResults?: string;
   publishQueue?: string;
   publishResults?: string;
   controlFile?: string;
@@ -153,7 +156,13 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
     let triage:TicketTriage[]=[];
     if(options.snapshotFile){try{triage=readTicketTriage(options.snapshotFile)}catch{warnings.push('Ticket triage snapshot unavailable.')}}
     if (options.capacityFile) { try { capacity = readProviderCapacity(options.capacityFile); if (manualCapacity) capacity = manualCapacity.merge(capacity); sessions = readProviderSessions(options.capacityFile); } catch { warnings.push('Provider capacity snapshot unavailable.'); } }
-    send(JSON.stringify({ capacity, sessions, triage, generatedAt: Date.now(), mode: control ? 'supervised-drafts' : 'read-only', controlEnabled: !!control, daemon, boards, warning: warnings.join(' ') || undefined }), 'application/json');
+    let jobActions:ReturnType<TicketActionStore['all']>=[];
+    if(options.jobDirectory&&actions){try{jobActions=actions.all()}catch{/* Execution state stays readable without action labels. */}}
+    const executionJobs=readExecutionJobs(options.jobDirectory,options.codeResults,boards,jobActions);
+    if(executionJobs.configured&&!executionJobs.available)warnings.push('Execution job intake metadata unavailable.');
+    if(executionJobs.runnerResultsConfigured&&!executionJobs.runnerResultsAvailable)warnings.push('Runner result metadata unavailable.');
+    if(executionJobs.partial||executionJobs.invalidRecords)warnings.push('Execution job metadata is partial; unsafe or invalid records were omitted.');
+    send(JSON.stringify({ capacity, sessions, triage, executionJobs, generatedAt: Date.now(), mode: control ? 'supervised-drafts' : 'read-only', controlEnabled: !!control, daemon, boards, warning: warnings.join(' ') || undefined }), 'application/json');
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);

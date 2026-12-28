@@ -1,0 +1,123 @@
+import * as assert from 'assert';
+import * as fs from 'fs';
+import * as path from 'path';
+import { randomUUID } from 'crypto';
+import { digest, gitBlob, immutableWrite, parseJson, validateCommand, verifyEnvelope, verifyResult, VerifiedCommand } from './controlBridge';
+import { applyCommand, ApplyConfig } from './controlBridgeApply';
+import { BridgeGitHub, fetchOnce, FetchConfig, verifyIssue, checkRepository } from './controlBridgeFetch';
+import { ticketDetailKey, writeTicketDetail } from '../dashboard/ticketDetails';
+
+async function main(){
+ const parent=fs.realpathSync(process.cwd()),root=fs.mkdtempSync(path.join(parent,'bridge-tests-'));
+ const dir=(name:string)=>{const p=path.join(root,name);fs.mkdirSync(p,{mode:0o750});return p};
+ const now=Date.now(),created=new Date(Math.floor(now/1000)*1000).toISOString(),expires=new Date(now+3600000).toISOString(),repo='example/private-control',project='example/private-project';
+ const command=(action:string,extra:object={})=>({version:1,id:randomUUID(),action,createdAt:created,expiresAt:expires,...extra});
+ const issue=(cmd:any,number=1)=>({id:9000000000+number,number,node_id:'I_'+number,title:'Factory command '+cmd.id,body:JSON.stringify(cmd),repository_url:'https://api.github.com/repos/'+repo,url:'https://api.github.com/repos/'+repo+'/issues/'+number,state:'open',user:{id:123,login:'example-owner'},created_at:created,updated_at:created,comments:0});
+ const proof=(i:any)=>({id:i.node_id,number:i.number,body:i.body,author:{login:i.user.login},createdAt:i.created_at,updatedAt:i.updated_at,state:'OPEN',lastEditedAt:null,editor:null});
+ const repoData={id:1234,full_name:repo,private:true,visibility:'private',default_branch:'main'};
+ try{
+  const owner=process.getuid?.()??1000;
+  const spoolDir=dir('spool'),resultDir=dir('results'),inboxRoot=dir('inbox'),publishQueue=dir('publication'),publishResults=dir('published');
+  const config:FetchConfig={repository:repo,repositoryId:1234,defaultBranch:'main',actors:[{id:123,login:'example-owner'}],credentialFile:path.join(root,'unneeded-token'),spoolDir,resultDir,resultOwnerUid:owner,spoolGid:process.getgid?.()??1000};
+  const acl:ApplyConfig={spoolDir,resultDir,spoolOwnerUid:owner,actorIds:[123],repositories:[project,'example/read-only','example/public'],snapshotFile:path.join(root,'portfolio.json'),inboxRoot,publishQueue,publishResults,maxSnapshotAgeMinutes:60};
+  checkRepository(repoData,config);assert.throws(()=>checkRepository({...repoData,private:false},config));assert.throws(()=>checkRepository({...repoData,id:999},config));
+  const status=command('status'),first=issue(status);
+  const envelope=verifyIssue(first,proof(first),config,now);
+  assert.throws(()=>verifyIssue({...first,user:{id:999,login:'example-owner'}},proof(first),config,now));
+  assert.throws(()=>verifyIssue({...first,pull_request:{}},proof(first),config,now));
+  assert.throws(()=>verifyIssue({...first,updated_at:expires},proof(first),config,now));
+  assert.throws(()=>verifyIssue(first,{...proof(first),lastEditedAt:created},config,now));
+  assert.throws(()=>verifyIssue(first,{...proof(first),body:'changed'},config,now));
+  assert.throws(()=>verifyIssue(first,{...proof(first),editor:{login:'example-owner'}},config,now));
+  assert.throws(()=>validateCommand({...status,author:'forged'},status.id,now));
+  assert.throws(()=>validateCommand({...status,expiresAt:created},status.id,now));
+  assert.throws(()=>validateCommand({...status,action:'shell'},status.id,now));
+  const revision='a'.repeat(40),blobSha='b'.repeat(40),ticketPath='Tickets/Backlog/T1.md',key=ticketDetailKey(project,revision,ticketPath);
+  const t={id:'T1',title:'Synthetic task',column:'Backlog',status:'Backlog',priority:'Normal',summary:'Synthetic',ticketPath:'Backlog/T1.md',detailKey:key,blobSha};
+  const b={board:'Example',mode:'tickets',writeEnabled:true,repoStatus:{private:true,defaultBranch:'main',pushedAt:null,openPrs:[],openPrsAvailable:true},columns:{Backlog:1},repository:project,ticketRoot:'Tickets',revision,tickets:[t],ready:[{id:'T1',title:'Synthetic task',priority:'Normal',ticketPath:'Backlog/T1.md'}],blocked:[],completedCount:0};
+  const snapshot=(boards:any[],asOf=new Date(now).toISOString())=>fs.writeFileSync(acl.snapshotFile,JSON.stringify({schemaVersion:1,asOf,boards}),{mode:0o640});
+  snapshot([b,{...b,board:'Read only',repository:'example/read-only',writeEnabled:false,tickets:[],ready:[]},{...b,board:'Public',repository:'example/public',repoStatus:{...b.repoStatus,private:false},tickets:[],ready:[]}]);
+  writeTicketDetail(acl.snapshotFile,{key,repository:project,revision,ticketPath,blobSha,markdown:'Synthetic content only'});
+  assert.equal(applyCommand(envelope,acl,now).boards,2);assert.equal(applyCommand(envelope,acl,now).ready,1);
+  const make=(c:any,n=2)=>{const i=issue(c,n);return verifyIssue(i,proof(i),config,now)};
+  const target={repository:project,detailKey:key,blobSha,value:'auto'};
+  const lookup=make(command('find-ticket',{repository:project,ticketId:'T1'}));
+  fs.writeFileSync(path.join(root,'ticket-triage.json'),JSON.stringify({schemaVersion:1,entries:[{repository:project,ticketPath:t.ticketPath,blobSha,classification:'agent-ready',recommendation:'Do not export this recommendation',checkedAt:created}]}),{mode:0o640});
+  const found=applyCommand(lookup,acl,now);
+  assert.deepEqual(found.ticket,{repository:project,ticketId:'T1',column:'Backlog',assignee:null,detailKey:key,blobSha,writeEnabled:true,triage:'agent-ready'});
+  assert.equal(verifyResult(found,lookup).code,'find-ticket');
+  assert.throws(()=>verifyResult({...found,ticket:{...found.ticket,title:'Do not export title'}},lookup));
+  assert.throws(()=>verifyResult({...found,ticket:{...found.ticket,repository:'example/wrong'}},lookup));
+  assert.throws(()=>verifyResult({...found,ticket:{...found.ticket,assignee:'github_pat_abcdefghij'}},lookup));
+  assert.throws(()=>make(command('find-ticket',{repository:project,ticketId:'../T1'})));
+  assert.throws(()=>make(command('find-ticket',{repository:project,ticketId:'T1',title:'extra'})));
+  assert.equal(applyCommand(make(command('find-ticket',{repository:project,ticketId:'t1'})),acl,now).code,'not-found');
+  assert.equal(applyCommand(make(command('find-ticket',{repository:'example/public',ticketId:'T1'})),acl,now).code,'scope-denied');
+  snapshot([{...b,repository:'example/read-only',writeEnabled:false,tickets:[{...t,detailKey:undefined,blobSha:undefined,assignee:'human-owner'}]}]);
+  const readOnly=applyCommand(make(command('find-ticket',{repository:'example/read-only',ticketId:'T1'})),acl,now);
+  assert.deepEqual(readOnly.ticket,{repository:'example/read-only',ticketId:'T1',column:'Backlog',assignee:'human-owner',detailKey:null,blobSha:null,writeEnabled:false,triage:null});
+  snapshot([{...b,tickets:[t,{...t,ticketPath:'Backlog/other.md'}]}]);
+  assert.equal(applyCommand(lookup,acl,now).code,'ambiguous-ticket');
+  snapshot([b,{...b,board:'Another'}]);
+  assert.equal(applyCommand(lookup,acl,now).code,'ambiguous-ticket');
+  snapshot([{...b,tickets:[{...t,blobSha:undefined}]}]);
+  assert.equal(applyCommand(lookup,acl,now).code,'stale-ticket');
+  snapshot([b],new Date(now-2*3600000).toISOString());
+  assert.equal(applyCommand(lookup,acl,now).code,'stale-ticket');
+  snapshot([b,{...b,board:'Read only',repository:'example/read-only',writeEnabled:false,tickets:[],ready:[]},{...b,board:'Public',repository:'example/public',repoStatus:{...b.repoStatus,private:false},tickets:[],ready:[]}]);
+  const assignment=make(command('assign',target));
+  assert.equal(applyCommand(assignment,acl,now).state,'awaiting-orchestration');
+  assert.equal(applyCommand(assignment,acl,now).state,'awaiting-orchestration');
+  assert.equal(fs.readdirSync(inboxRoot).filter(n=>n.startsWith('ticket-action-')).length,1);
+  assert.equal(fs.readdirSync(publishQueue).length,0);
+  assert.equal(applyCommand(make(command('action-status',{actionId:assignment.command.id})),acl,now).state,'awaiting-orchestration');
+  assert.equal(applyCommand(make(command('assign',{...target,repository:'example/public'})),acl,now).code,'scope-denied');
+  assert.equal(applyCommand(make(command('assign',{...target,repository:'example/read-only'})),acl,now).code,'scope-denied');
+  assert.equal(applyCommand(make(command('assign',{...target,blobSha:'c'.repeat(40)})),acl,now).code,'stale-ticket');
+  assert.throws(()=>make(command('comment',{...target,value:'api_key=abcdefghijk'})));
+  const comment=make(command('comment',{...target,value:'Verification note'}));
+  assert.equal(applyCommand(comment,acl,now).state,'queued');
+  assert.equal(fs.readdirSync(publishQueue).length,1);
+  assert.equal(applyCommand(comment,acl,now).state,'queued');
+  assert.equal(fs.readdirSync(publishQueue).length,1);
+  const completed={...b,tickets:[{...t,column:'Completed',status:'Done'}]};snapshot([completed]);
+  assert.equal(applyCommand(make(command('assign',target)),acl,now).code,'completed-ticket');
+  snapshot([b],new Date(now-2*3600000).toISOString());
+  assert.equal(applyCommand(make(command('assign',target)),acl,now).code,'stale-ticket');
+  snapshot([b]);
+  assert.equal(applyCommand(envelope,acl,now+2*3600000).state,'expired');
+  const responses=new Map<string,Buffer>();let puts=0;let listed:any[]=[first];
+  const api:BridgeGitHub={
+   async get(route){
+    if(route==='/repos/'+repo)return {status:200,value:repoData};
+    if(route.includes('/branches/'))return {status:200,value:{commit:{sha:revision+revision.slice(0,24)}}};
+    if(route.includes('/issues?'))return {status:200,value:listed};
+    if(route.endsWith('/issues/1'))return {status:200,value:first};
+    if(route.includes('/contents/responses/')){
+     const p=route.split('/contents/')[1].split('?')[0];const raw=responses.get(p);
+     return raw?{status:200,value:{type:'file',path:p,encoding:'base64',sha:gitBlob(raw,64),size:raw.length,content:raw.toString('base64')}}:{status:404,value:null};
+    }
+    throw Error('unexpected-route');
+   },
+   async put(route,body:any){assert.equal(route,'/repos/'+repo+'/contents/responses/'+status.id+'.json');assert.equal(body.branch,'main');assert.equal(body.sha,undefined);puts++;responses.set('responses/'+status.id+'.json',Buffer.from(body.content,'base64'));return {status:201,value:{}}},
+   async issueEditProof(){return proof(first)}
+  };
+  assert.deepEqual(await fetchOnce(config,api,now),{accepted:1,rejected:0,published:0,conflicts:0});
+  assert.equal((await fetchOnce(config,api,now)).accepted,0);
+  const fromDisk=verifyEnvelope(parseJson(fs.readFileSync(path.join(spoolDir,status.id+'.json')),16384),status.id);
+  const response=applyCommand(fromDisk,acl,now);
+  assert.throws(()=>verifyResult({...response,privateData:'secret'},fromDisk));
+  assert.equal(immutableWrite(resultDir,status.id+'.json',response),true);
+  assert.equal(immutableWrite(resultDir,status.id+'.json',{...response,ready:999}),false);
+  assert.equal((await fetchOnce(config,api,now)).published,1);assert.equal(puts,1);
+  assert.equal((await fetchOnce(config,api,now)).published,0);assert.equal(puts,1);
+  responses.set('responses/'+status.id+'.json',Buffer.from('different'));
+  assert.equal((await fetchOnce(config,api,now)).conflicts,1);assert.equal(puts,1);
+  const duplicate=command('status'),duplicateA=issue(duplicate,2),duplicateB=issue(duplicate,3);
+  listed=[duplicateA,duplicateB];
+  assert.equal((await fetchOnce(config,api,now)).rejected,2);
+  assert.equal(fs.existsSync(path.join(spoolDir,duplicate.id+'.json')),false);
+  console.log('Control bridge synthetic tests passed: identity, immutable owner issues, strict schema/TTL, private scope, stale blob, exact ticket discovery, idempotency, no-overwrite publication, duplicate rejection.');
+ }finally{const actual=fs.realpathSync(root);if(path.dirname(actual)!==parent||!path.basename(actual).startsWith('bridge-tests-'))throw Error('test-cleanup-scope');fs.rmSync(actual,{recursive:true})}
+}
+main().catch(e=>{console.error(e);process.exitCode=1});

@@ -1,0 +1,10 @@
+{
+  "schemaVersion":1,
+  "enabled":false,
+  "projects":[{"name":"Example app","repository":"example-org/example-app","repositoryId":10001,"credentialFile":"/path/to/private/app-candidates-read.token","ticketRoot":"Tickets","writeEnabled":false,"codeCandidatesEnabled":true}],
+  "jobsDirectory":"/path/to/private/jobs",
+  "resultsDirectory":"/path/to/private/code-results",
+  "evidenceDirectory":"/path/to/private/code-evidence",
+  "reviewResults":"/path/to/private/review-results",
+  "runner":{"user":"factory-example-reviewer","home":"/var/lib/factory-example-reviewer","executable":"/var/lib/factory-example-reviewer/.local/bin/devin","model":"swe-2-1-medium","inputDirectory":"/var/lib/factory-review-input"}
+}

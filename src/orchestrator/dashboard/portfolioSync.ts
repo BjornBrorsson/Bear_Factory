@@ -1,10 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { TicketParser } from '../../ticketParser';
-import { ticketDetailKey, writeTicketDetail, hasTicketDetail, pruneTicketDetails } from './ticketDetails';
+import { ticketDetailKey, writeTicketDetail, readVerifiedCachedMarkdown, gitBlobMatches, pruneTicketDetails } from './ticketDetails';
 import { Ticket } from '../../types';
 import { DependencyScheduler } from '../scheduler/dependencyScheduler';
-import { PORTFOLIO_SNAPSHOT_MAX_BYTES, PortfolioBoardMode, PortfolioRepoStatus, PortfolioPullRequest } from './portfolioSnapshot';
+import { PORTFOLIO_SNAPSHOT_MAX_BYTES, PortfolioBoardMode, PortfolioRepoStatus, PortfolioPullRequest, PortfolioSnapshotBoard, readPortfolioSnapshot } from './portfolioSnapshot';
 
 export interface PortfolioProjectConfig {
   name: string;
@@ -72,9 +72,10 @@ async function repositoryStatus(repository: string, repo: any, query: (suffix: s
 export async function syncPortfolio(config: PortfolioSyncConfig, output: string, request: Request = github): Promise<number> {
   if (config.schemaVersion !== 1 || !Array.isArray(config.projects) || !config.projects.length || config.projects.length > 50) throw new Error('Invalid portfolio configuration');
   const seen = new Set<string>();
-  let old: any = { boards: [] };
+  // Read and validate the previous bounded snapshot only once. Never reparse it for each ticket.
+  let old: PortfolioSnapshotBoard[]=[];
   if (fs.existsSync(output)) {
-    try { old = JSON.parse(fs.readFileSync(output, 'utf8')); } catch { /* Rebuild a corrupt informational snapshot. */ }
+    try { old=readPortfolioSnapshot(output); } catch { /* Rebuild a corrupt informational snapshot. */ }
   }
   const boards = [];
   for (const project of config.projects) {
@@ -96,8 +97,17 @@ export async function syncPortfolio(config: PortfolioSyncConfig, output: string,
     }
     const commit = await query('/commits/' + encodeURIComponent(repo.default_branch));
     if (typeof commit.sha !== 'string' || typeof commit.commit?.tree?.sha !== 'string') throw new Error('Repository revision unavailable');
-    const prior = Array.isArray(old.boards) ? old.boards.find((b: any) => b.board === project.name && b.repository === project.repository && b.revision === commit.sha && b.ticketRoot === ticketRoot && b.mode !== 'repository' && Array.isArray(b.tickets) && b.tickets.every((t:any)=>Object.prototype.hasOwnProperty.call(t,"assignee") && t.detailKey && t.blobSha && hasTicketDetail(output,t.detailKey))) : undefined;
-    if (prior) { boards.push({...prior, mode, writeEnabled, repoStatus}); continue; }
+    const prior=old.find(b=>b.board===project.name&&b.repository===project.repository&&b.ticketRoot===ticketRoot&&b.mode==='tickets'&&b.revision&&Array.isArray(b.tickets));
+    const priorTickets=new Map((prior?.tickets||[]).map(t=>[ticketRoot+'/'+t.ticketPath,t]));
+    const cachedMarkdown=(fullPath:string,blobSha:string):string|undefined=>{
+      const t=priorTickets.get(fullPath);
+      if(!prior?.revision||!t?.detailKey||t.blobSha!==blobSha)return undefined;
+      return readVerifiedCachedMarkdown(output,{key:t.detailKey,repository:project.repository,revision:prior.revision,ticketPath:fullPath,blobSha});
+    };
+    if(prior&&prior.revision===commit.sha&&prior.tickets?.every(t=>t.blobSha&&cachedMarkdown(ticketRoot+'/'+t.ticketPath,t.blobSha)!==undefined)){
+      const {source:_source,asOf:_asOf,...persisted}=prior;
+      boards.push({...persisted,mode,writeEnabled,repoStatus});continue;
+    }
     let treeSha = commit.commit.tree.sha;
     for (const segment of ticketRoot.split('/')) {
       const tree = await query('/git/trees/' + encodeURIComponent(treeSha));
@@ -121,14 +131,21 @@ export async function syncPortfolio(config: PortfolioSyncConfig, output: string,
         const lower = parts.map(p => p.toLowerCase());
         const isReady = lower[0] === 'ready' || (lower[0] === 'backlog' && lower[1] === 'ready' && parts.length > 2);
         const isComplete = completedColumns.has(lower[0]);
-        const data = await query('/git/blobs/' + encodeURIComponent(entry.sha));
-        if (data.encoding !== 'base64' || typeof data.content !== 'string' || data.content.length > 1024 * 1024) throw new Error('Invalid ticket blob');
-        const content = Buffer.from(data.content, 'base64').toString('utf8');
+        const fullPath=ticketRoot+'/'+entry.path;
+        let content=cachedMarkdown(fullPath,entry.sha);
+        if(content===undefined){
+          const data=await query('/git/blobs/'+encodeURIComponent(entry.sha));
+          if(data.encoding!=='base64'||typeof data.content!=='string'||data.content.length>1024*1024)throw new Error('Invalid ticket blob');
+          const bytes=Buffer.from(data.content,'base64');
+          content=bytes.toString('utf8');
+          if(!gitBlobMatches(bytes,entry.sha))throw new Error('Ticket blob hash mismatch');
+          // Preserve existing display behavior for legacy non-UTF-8 Markdown; its decoded bytes cannot become an immutable cache hit.
+        }
         const virtualRoot = path.resolve('virtual-board');
         const file = path.join(virtualRoot, ...parts);
         const ticket = TicketParser.parse(file, content, virtualRoot, isComplete ? 'Completed' : isReady ? 'Ready' : column, parts.slice(1, -1).join('/') || null);
         const owner=content.match(/^\s*\|\s*\*{0,2}Owner\*{0,2}\s*\|\s*([^|\r\n]+)\|/im)?.[1]?.trim() || content.match(/^\s*\*{0,2}Owner:\*{0,2}\s*([^\r\n·|]+)/im)?.[1]?.trim();
-        const fullPath=ticketRoot+'/'+entry.path;const detailKey=ticketDetailKey(project.repository,commit.sha,fullPath);
+        const detailKey=ticketDetailKey(project.repository,commit.sha,fullPath);
         writeTicketDetail(output,{key:detailKey,repository:project.repository,revision:commit.sha,ticketPath:fullPath,blobSha:entry.sha,markdown:content});
         return { column, isReady, isComplete, ticket, assignee: ticket.assignee || owner || null,detailKey,blobSha:entry.sha };
       }));

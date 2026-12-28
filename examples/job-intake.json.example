@@ -1,0 +1,9 @@
+{
+  "snapshotFile":"/path/to/private/portfolio-snapshot.json",
+  "inboxRoot":"/path/to/private/inbox",
+  "publishQueue":"/path/to/private/publish-queue",
+  "publishResults":"/path/to/private/publish-results",
+  "reviewResults":"/path/to/private/review-results",
+  "jobDirectory":"/path/to/private/jobs",
+  "capacityFile":"/path/to/private/capacity.json"
+}

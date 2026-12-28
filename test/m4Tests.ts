@@ -589,7 +589,13 @@ async function runM4Tests() {
   const syncOutput = path.join(syncRoot, 'snapshot.json');
   fs.writeFileSync(credentialFile, 'synthetic-only', { encoding: 'utf8', mode: 0o600 });
   const calls: string[] = [];
-  let prFail = false, prTitle = 'Initial PR';
+  let prFail = false, prTitle = 'Initial PR', revision='verified-revision', notReadyPath='Assistance Required/NOT-READY.md', corruptRemote=false;
+  const {createHash}=await import('crypto');
+  const blobHash=(md:string)=>createHash('sha1').update('blob '+Buffer.byteLength(md)+'\0').update(md).digest('hex');
+  let candidate='# DEMO-2 - Example ready\n\n| Field | Value |\n|---|---|\n| **ID** | DEMO-2 |\n| **Status** | Backlog |\n| **Depends on** | DEMO-1 |\n\n## Acceptance Criteria\n- [ ] Verify\n';
+  const complete='# DEMO-1 - Complete\n\n| Field | Value |\n|---|---|\n| **ID** | DEMO-1 |\n| **Status** | Completed |\n';
+  const notReady='# DEMO-3 - Waiting on approval\n\n## Summary\nNeeds owner decision';
+  const blobCalls=()=>calls.filter(c=>c.startsWith('/git/blobs/'));
   const mockRequest = async (_repo: string, suffix: string, _token: string) => {
     calls.push(suffix);
     if (!suffix) return { default_branch: 'main', private: _repo !== 'example/repo-only', pushed_at: '2026-01-01T10:00:00Z' };
@@ -598,25 +604,24 @@ async function runM4Tests() {
       return Array.from({length: _repo === 'example/repo-only' ? 100 : 1}, (_,i)=>({number:i+1,title:prTitle,draft:false,state:'open',updated_at:'2026-01-01T11:00:00Z',html_url:'https://invalid.example/',user:{login:'example-author'},body:'private body excluded',diff:'private diff excluded'}));
     }
     if (_repo === 'example/repo-only') throw new Error('Repository-only sync must never read a commit or tree');
-    if (suffix === '/commits/main') return { sha: 'verified-revision', commit: { tree: { sha: 'root-tree' } } };
+    if (suffix === '/commits/main') return { sha: revision, commit: { tree: { sha: 'root-tree' } } };
     if (suffix === '/git/trees/root-tree') return { tree: [{ path: 'Tickets', type: 'tree', sha: 'board-tree' }] };
     if (suffix === '/git/trees/board-tree?recursive=1') return { tree: [
-      { path: 'Backlog/Ready/DEMO-2.md', type: 'blob', mode: '100644', sha: 'candidate' },
-      { path: 'Completed/DEMO-1.md', type: 'blob', mode: '100644', sha: 'complete' },
-      { path: 'Assistance Required/NOT-READY.md', type: 'blob', mode: '100644', sha: 'not-ready' },
+      { path: 'Backlog/Ready/DEMO-2.md', type: 'blob', mode: '100644', sha: blobHash(candidate) },
+      { path: 'Completed/DEMO-1.md', type: 'blob', mode: '100644', sha: blobHash(complete) },
+      { path: notReadyPath, type: 'blob', mode: '100644', sha: blobHash(notReady) },
       { path: 'Backlog/Ready/ESCAPE.md', type: 'blob', mode: '120000', sha: 'symlink' }
     ] };
-    const blob = suffix.endsWith('candidate') ? '# DEMO-2 - Example ready\n\n| Field | Value |\n|---|---|\n| **ID** | DEMO-2 |\n| **Status** | Backlog |\n| **Depends on** | DEMO-1 |\n\n## Acceptance Criteria\n- [ ] Verify\n' :
-      suffix.endsWith('complete') ? '# DEMO-1 - Complete\n\n| Field | Value |\n|---|---|\n| **ID** | DEMO-1 |\n| **Status** | Completed |\n' : suffix.endsWith('not-ready') ? '# DEMO-3 - Waiting on approval\n\n## Summary\nNeeds owner decision' : undefined;
+    const blob=[candidate,complete,notReady].find(md=>suffix==='/git/blobs/'+blobHash(md));
     if (blob === undefined) throw new Error('Unexpected non-board blob');
-    return { encoding: 'base64', content: Buffer.from(blob).toString('base64') };
+    return {encoding:'base64',content:Buffer.from(corruptRemote&&blob===candidate?'not the registered object':blob).toString('base64')};
   };
   const syncConfig = { schemaVersion: 1 as const, projects: [{ name: 'Example project', repository: 'example/project', credentialFile }, { name:'Repository only', repository:'example/repo-only', credentialFile, boardMode:'repository' as const,writeEnabled:true }] };
   assert(await syncPortfolio(syncConfig, syncOutput, mockRequest) === 2, 'Read-only sync publishes approved registered projects');
   const saved = fs.readFileSync(syncOutput, 'utf8');
   const synced = JSON.parse(saved);
   assert(synced.boards[0].ready.length === 1 && synced.boards[0].columns['Assistance Required'] === 1, 'Verified commit and ticket counts from remote tree');
-  assert(synced.boards[0].tickets.length === 3 && calls.some(c => c.endsWith('not-ready')) && !calls.some(c => c.endsWith('symlink')), 'Full ticket metadata includes blocked work and excludes symlinks');
+  assert(synced.boards[0].tickets.length === 3 && calls.some(c => c.endsWith(blobHash(notReady))) && !calls.some(c => c.endsWith('symlink')), 'Full ticket metadata includes blocked work and excludes symlinks');
   assert(!saved.includes('synthetic-only'), 'Credential excluded from snapshot');
   const {readPortfolioSnapshot}=await import('../src/orchestrator/dashboard/portfolioSnapshot');
   const readBoards=readPortfolioSnapshot(syncOutput);
@@ -632,6 +637,47 @@ async function runM4Tests() {
   await syncPortfolio(syncConfig, syncOutput, mockRequest);
   const partial=readPortfolioSnapshot(syncOutput);
   assert(partial[0].tickets?.length===3&&!partial[0].repoStatus?.openPrsAvailable&&partial[0].repoStatus?.openPrs.length===0,'Partial PR API failure preserves tickets and marks PR data unavailable');
+  // Cross-revision reuse must follow the exact path and SHA from the new Git tree.
+  const firstDetails=readBoards[0].tickets!;
+  const detailPath=(key:string)=>path.join(syncRoot,'ticket-details',key+'.json');
+  const {readTicketDetail}=await import('../src/orchestrator/dashboard/ticketDetails');
+  let beforeBlobs=blobCalls().length;
+  revision='new-revision';candidate=candidate.replace('Example ready','Updated ready');prFail=false;
+  await syncPortfolio(syncConfig,syncOutput,mockRequest);
+  assert(blobCalls().length===beforeBlobs+1&&blobCalls().at(-1)?.endsWith(blobHash(candidate)),'Changed revision fetches only the changed blob');
+  let current=readPortfolioSnapshot(syncOutput)[0];
+  const reused=current.tickets!.find(t=>t.blobSha===blobHash(complete))!;
+  assert(reused.detailKey!==firstDetails.find(t=>t.blobSha===blobHash(complete))!.detailKey&&readTicketDetail(syncOutput,reused.detailKey!).detail.markdown===complete,'Unchanged immutable content rekeyed for the new revision');
+  assert(firstDetails.every(t=>!fs.existsSync(detailPath(t.detailKey!))),'Old revision detail keys pruned only after successful snapshot');
+  // Tampering with the previous Markdown or removing a cache file must force API fallback.
+  const bad=current.tickets!.find(t=>t.blobSha===blobHash(complete))!;
+  const absent=current.tickets!.find(t=>t.blobSha===blobHash(notReady))!;
+  const badDetail=JSON.parse(fs.readFileSync(detailPath(bad.detailKey!),'utf8'));
+  fs.writeFileSync(detailPath(bad.detailKey!),JSON.stringify({...badDetail,markdown:'Tampered content'}));
+  fs.unlinkSync(detailPath(absent.detailKey!));
+  beforeBlobs=blobCalls().length;revision='third-revision';
+  await syncPortfolio(syncConfig,syncOutput,mockRequest);
+  assert(blobCalls().length===beforeBlobs+2&&blobCalls().slice(beforeBlobs).includes('/git/blobs/'+blobHash(complete))&&blobCalls().slice(beforeBlobs).includes('/git/blobs/'+blobHash(notReady)),'Tampered and missing previous caches both fetch exact blobs');
+  current=readPortfolioSnapshot(syncOutput)[0];
+  assert(readTicketDetail(syncOutput,current.tickets!.find(t=>t.blobSha===blobHash(complete))!.detailKey!).detail.markdown===complete,'Cache fallback returns verified real content');
+  // On unchanged revisions, malformed cache identity triggers a tree recheck and repair.
+  const wrongIdentity=current.tickets!.find(t=>t.blobSha===blobHash(complete))!;
+  const wrong=JSON.parse(fs.readFileSync(detailPath(wrongIdentity.detailKey!),'utf8'));
+  fs.writeFileSync(detailPath(wrongIdentity.detailKey!),JSON.stringify({...wrong,repository:'other/repo'}));
+  beforeBlobs=blobCalls().length;
+  await syncPortfolio(syncConfig,syncOutput,mockRequest);
+  assert(blobCalls().length===beforeBlobs+1&&readTicketDetail(syncOutput,wrongIdentity.detailKey!).detail.repository==='example/project','Same-revision corrupt identity repaired with exact API blob');
+  // An identical SHA at a new path is not a cache hit: path is part of the authority boundary.
+  beforeBlobs=blobCalls().length;revision='fourth-revision';notReadyPath='Backlog/RENAMED.md';
+  await syncPortfolio(syncConfig,syncOutput,mockRequest);
+  assert(blobCalls().length===beforeBlobs+1&&blobCalls().at(-1)?.endsWith(blobHash(notReady)),'Renamed path never reuses prior-path cache even with identical bytes');
+  current=readPortfolioSnapshot(syncOutput)[0];
+  const preserved=fs.readFileSync(syncOutput,'utf8');
+  const preservedKeys=current.tickets!.map(t=>t.detailKey!);
+  revision='fifth-revision';candidate=candidate.replace('Updated ready','New content');corruptRemote=true;
+  let mismatchFailed=false;try{await syncPortfolio(syncConfig,syncOutput,mockRequest)}catch{mismatchFailed=true}
+  assert(mismatchFailed&&fs.readFileSync(syncOutput,'utf8')===preserved&&preservedKeys.every(key=>fs.existsSync(detailPath(key))),'A mismatched API blob aborts refresh and retains prior snapshot and all detail keys');
+  corruptRemote=false;
   const previous = fs.readFileSync(syncOutput, 'utf8');
   let failed = false;
   try { await syncPortfolio(syncConfig, syncOutput, async () => { throw new Error('synthetic auth failure'); }); } catch { failed = true; }

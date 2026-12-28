@@ -203,6 +203,9 @@ async function run() {
   for (const [entry, out, stub] of [
     ['fleetTests.ts', 'fleetTests.js', false],
     ['autoRouterTests.ts', 'autoRouterTests.js', false],
+    ['jobIntakeTests.ts', 'jobIntakeTests.js', false],
+    ['codeCandidateTests.ts', 'codeCandidateTests.js', false],
+    ['unifiedDiffValidatorTests.ts', 'unifiedDiffValidatorTests.js', false],
     ['boardManagerTests.ts', 'boardManagerTests.js', true],
     ['catalogTests.ts', 'catalogTests.js', false],
     ['messageBoardTests.ts', 'messageBoardTests.js', false]
@@ -223,6 +226,14 @@ async function run() {
     }
   }
 
+  for (const [entry, out] of [
+    ['src/orchestrator/controlBridge/controlBridgeFetchCli.ts', 'controlBridgeFetchCli.js'],
+    ['src/orchestrator/controlBridge/controlBridgeApplyCli.ts', 'controlBridgeApplyCli.js'],
+    ['src/orchestrator/controlBridge/controlBridgeTests.ts', 'controlBridgeTests.js'],
+    ['src/orchestrator/dashboard/jobVisibilityTests.ts', 'jobVisibilityTests.js']
+  ]) {
+    await esbuild.build({entryPoints:['./'+entry],bundle:true,outfile:'./dist/'+out,external:['vscode'],format:'cjs',platform:'node',target:'node20',sourcemap:true,minify:false});
+  }
   await esbuild.build({
     entryPoints: ['./src/fleet/modelsCli.ts'],
     bundle: true,

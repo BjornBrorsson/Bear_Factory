@@ -8,6 +8,8 @@ import { syncPortfolio } from '../dashboard/portfolioSync';
 import { processPublishQueue } from '../dashboard/ticketPublisher';
 import { processTicketReviewQueue, runFreeTicketReviewer } from '../review/ticketReviewWorker';
 import { processAutoQueue } from '../dashboard/autoRouter';
+import { processJobIntake } from '../dashboard/jobIntake';
+import { applySingleFilePatch, processCodeCandidateQueue, runFreeCodeGenerator } from '../review/codeCandidateWorker';
 import { runDevinPilot } from './devinPilot';
 
 export interface CliResult {
@@ -86,6 +88,28 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
         return { exitCode: 0, output: 'Synced ' + count + ' registered project boards (read-only).' };
       }
 
+      case 'code-candidates': {
+        if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: code-candidates --config <private file>');
+        const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
+        return {exitCode:0,output:'Processed '+await processCodeCandidateQueue(config,applySingleFilePatch)+' read-only code candidates'};
+      }
+      case 'pilot-code-candidate': {
+        if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: pilot-code-candidate --config <private file>');
+        const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
+        const original='def add(a, b):\n    return a - b\n',filename='add.py';
+        const generated=await runFreeCodeGenerator(config.runner,'Do not call tools. Synthetic fixture only. Return only a canonical unified diff with --- a/add.py and +++ b/add.py fixing add.py; no prose, metadata or fences. Source:\n'+original+'\nAcceptance: add(2, 3) == 5.');
+        const patch=applySingleFilePatch(generated.diff,filename,original);
+        if(patch.after!=='def add(a, b):\n    return a + b\n')return {exitCode:1,output:'Synthetic source did not match expected fix'};
+        const reviewed=await runFreeTicketReviewer(config.runner,'Independent synthetic source review. No tools or tests. Verify only the exact proposed add.py patch against acceptance add(2, 3) == 5. Return JSON {"approved":true or false,"criteria":[{"criterion":"arithmetic implementation","passed":true or false}],"blockingFindings":[]}. '+JSON.stringify({before:original,after:patch.after,diff:patch.diff}));
+        const ok=reviewed.sessionId!==generated.sessionId&&reviewed.startedAt>=generated.finishedAt&&reviewed.approved&&reviewed.criteria.every(c=>c.passed)&&!reviewed.blockingFindings.length;
+        return {exitCode:ok?0:1,output:JSON.stringify({patchVerified:true,independentReview:ok,implementationSessionId:generated.sessionId,reviewSessionId:reviewed.sessionId,testsRun:false})};
+      }
+
+      case 'intake-jobs': {
+        if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: intake-jobs --config <private file>');
+        const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
+        return {exitCode:0,output:JSON.stringify(processJobIntake(config))};
+      }
       case 'route-auto': {
         if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: route-auto --config <private file>');
         const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
@@ -113,6 +137,8 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
         let port = 8765;
         let snapshotFile: string | undefined;
         let capacityFile: string | undefined;
+        let jobDirectory: string | undefined;
+        let codeResults: string | undefined;
         let publishQueue: string | undefined;
         let publishResults: string | undefined;
         let controlFile: string | undefined;
@@ -131,6 +157,10 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
             const flag=args[i], value=args[++i];
             if(!value||value.startsWith('--'))throw new Error('Missing publication directory');
             if(flag==='--publish-queue')publishQueue=path.resolve(workspaceRoot,value);else publishResults=path.resolve(workspaceRoot,value);
+          } else if (args[i] === '--jobs' || args[i] === '--code-results') {
+            const flag=args[i],value=args[++i];
+            if(!value||value.startsWith('--'))throw new Error('Missing execution metadata directory');
+            if(flag==='--jobs')jobDirectory=path.resolve(workspaceRoot,value);else codeResults=path.resolve(workspaceRoot,value);
           } else if (args[i] === '--capacity-snapshot') {
             capacityFile = args[++i];
             if (!capacityFile || capacityFile.startsWith('--')) throw new Error('Missing private capacity snapshot path');
@@ -150,7 +180,8 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
             if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error('Invalid dashboard port');
           } else throw new Error('Unknown dashboard option: ' + args[i]);
         }
-        const server = await startFactoryDashboard({ workspaceRoot, boardPaths: noLocalBoards ? [] : boards.length ? boards : undefined, snapshotFile, capacityFile, controlFile, machineControlFile, publishQueue, publishResults, port });
+        if(codeResults&&(!jobDirectory||codeResults===jobDirectory))throw new Error('--code-results requires a separate --jobs directory');
+        const server = await startFactoryDashboard({ workspaceRoot, boardPaths: noLocalBoards ? [] : boards.length ? boards : undefined, snapshotFile, capacityFile, jobDirectory, codeResults, controlFile, machineControlFile, publishQueue, publishResults, port });
         return { exitCode: 0, output: 'Factory dashboard listening locally on http://127.0.0.1:' + server.port };
       }
 
@@ -228,7 +259,13 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
           `  status [--json]          Display daemon status, queue state, and active leases`,
           `  pilot-devin --model <id> [--executable <path>]  Supervised synthetic test, verified Free model only`,
           `  sync-snapshot --config <file> --output <file>  Sync approved GitHub board metadata (read-only)`,
-          `  dashboard [--port <port>] [--board <path>] [--snapshot <file>] [--no-local-boards]  Start read-only local web dashboard`,
+          `  dashboard [--port <port>] [--board <path>] [--snapshot <file>] [--jobs <directory>] [--code-results <directory>] [--no-local-boards]  Start read-only local web dashboard`,
+          `  route-auto --config <file>  Process scoped owner assignment requests (no session launch)`,
+          `  publish-tickets --config <file>  Create explicitly queued Markdown-only PRs`,
+          `  review-ticket-prs --config <file>  Optional independent exact ticket-only review`,
+          `  intake-jobs --config <file>  Queue immutable eligible execution metadata (no model call)`,
+          `  code-candidates --config <file>  Opt-in read-only one-file candidate preparation; no PR or code execution`,
+          `  pilot-code-candidate --config <file>  Optional live synthetic Free-entitlement model pilot`,
           `  plan [--board <path>] [--json]  Read ready/blocked tickets (repeat --board; no dispatch)`,
           `  run [--board <path>]     Trigger scheduler loop for ready tasks`,
           `  pause                    Pause queue dispatch`,

@@ -24,3 +24,9 @@ ticket-triage.json
 publish-queue/
 publish-results/
 review-results/
+
+jobs/
+code-results/
+code-evidence/
+bridge-verified/
+bridge-results/

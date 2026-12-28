@@ -1,0 +1,11 @@
+{
+  "repository":"example-org/private-control",
+  "repositoryId":10001,
+  "defaultBranch":"main",
+  "actors":[{"id":10002,"login":"example-owner"}],
+  "credentialFile":"/path/to/private/bridge.token",
+  "spoolDir":"/path/to/private/bridge-verified",
+  "resultDir":"/path/to/private/bridge-results",
+  "resultOwnerUid":1001,
+  "spoolGid":1001
+}
