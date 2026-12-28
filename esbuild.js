@@ -240,6 +240,7 @@ async function run() {
     ['src/orchestrator/controlBridge/controlBridgeApplyCli.ts', 'controlBridgeApplyCli.js'],
     ['src/orchestrator/controlBridge/controlBridgeTests.ts', 'controlBridgeTests.js'],
     ['src/orchestrator/dashboard/jobVisibilityTests.ts', 'jobVisibilityTests.js'],
+    ['test/sessionObservationTests.ts', 'sessionObservationTests.js'],
     ['src/orchestrator/controlBridge/directBridgeRegressionTests.ts', 'directBridgeRegressionTests.js'],
     ['src/orchestrator/dashboard/reviewEvidenceUiTests.ts', 'reviewEvidenceUiTests.js'],
     ['src/orchestrator/dashboard/scopePlanVisibilityTests.ts', 'scopePlanVisibilityTests.js'],

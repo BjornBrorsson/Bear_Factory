@@ -185,6 +185,7 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
         let port = 8765;
         let snapshotFile: string | undefined;
         let capacityFile: string | undefined;
+        let sessionObservationFile: string | undefined;
         let jobDirectory: string | undefined;
         let codeResults: string | undefined;
         let codePublications: string | undefined;
@@ -218,6 +219,10 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
             if(flag==='--jobs')jobDirectory=path.resolve(workspaceRoot,value);else if(flag==='--code-results')codeResults=path.resolve(workspaceRoot,value);else if(flag==='--code-publications')codePublications=path.resolve(workspaceRoot,value);else if(flag==='--code-tests')codeTests=path.resolve(workspaceRoot,value);else scopePlans=path.resolve(workspaceRoot,value);
           } else if (args[i] === '--review-evidence') {
             const value=args[++i];if(!value||value.startsWith('--')) throw new Error('Missing private review evidence config');reviewEvidenceFile=path.resolve(workspaceRoot,value);
+          } else if (args[i] === '--session-observations') {
+            const value=args[++i];
+            if(!value||value.startsWith('--'))throw new Error('Missing private session observation snapshot path');
+            sessionObservationFile=path.resolve(workspaceRoot,value);
           } else if (args[i] === '--capacity-snapshot') {
             capacityFile = args[++i];
             if (!capacityFile || capacityFile.startsWith('--')) throw new Error('Missing private capacity snapshot path');
@@ -241,7 +246,7 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
         if(codePublications&&(!jobDirectory||!codeResults||codePublications===jobDirectory||codePublications===codeResults))throw new Error('--code-publications requires distinct --jobs and --code-results directories');
         if(codeTests&&(!jobDirectory||!codeResults||!codePublications||new Set([jobDirectory,codeResults,codePublications,codeTests]).size!==4))throw new Error('--code-tests requires distinct --jobs, --code-results and --code-publications directories');
         if(scopePlans&&[jobDirectory,codeResults,codePublications,codeTests,publishQueue,publishResults].includes(scopePlans))throw new Error('--scope-plans requires a separate directory');
-        const server = await startFactoryDashboard({ workspaceRoot, boardPaths: noLocalBoards ? [] : boards.length ? boards : undefined, snapshotFile, capacityFile, jobDirectory, codeResults, codePublications, codeTests, scopePlans, controlFile, reviewEvidenceFile, machineControlFile, publishQueue, publishResults, directTicketLane,port });
+        const server = await startFactoryDashboard({ workspaceRoot, boardPaths: noLocalBoards ? [] : boards.length ? boards : undefined, snapshotFile, capacityFile, sessionObservationFile, jobDirectory, codeResults, codePublications, codeTests, scopePlans, controlFile, reviewEvidenceFile, machineControlFile, publishQueue, publishResults, directTicketLane,port });
         return { exitCode: 0, output: 'Factory dashboard listening locally on http://127.0.0.1:' + server.port };
       }
 
@@ -319,7 +324,7 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
           `  status [--json]          Display daemon status, queue state, and active leases`,
           `  pilot-devin --model <id> [--executable <path>]  Supervised synthetic test, verified Free model only`,
           `  sync-snapshot --config <file> --output <file>  Sync approved GitHub board metadata (read-only)`,
-          `  dashboard [--port <port>] [--board <path>] [--snapshot <file>] [--jobs <directory>] [--code-results <directory>] [--code-publications <directory>] [--code-tests <directory>] [--scope-plans <directory>] [--no-local-boards]  Start read-only local web dashboard`,
+          `  dashboard [--port <port>] [--session-observations <file>] [--board <path>] [--snapshot <file>] [--jobs <directory>] [--code-results <directory>] [--code-publications <directory>] [--code-tests <directory>] [--scope-plans <directory>] [--no-local-boards]  Start read-only local web dashboard`,
           `  plan-scopes --config <file>  Read-only independent scope suggestions (no assignment or execution)`,
           `  plan [--board <path>] [--json]  Read ready/blocked tickets (repeat --board; no dispatch)`,
           `  run [--board <path>]     Trigger scheduler loop for ready tasks`,

@@ -13,6 +13,7 @@ import { readTicketTriage, TicketTriage } from './ticketTriage';
 import { readExecutionJobs } from './jobVisibility';
 import { readReviewEvidenceConfig, readReviewEvidence, readReviewAttachment, requestReviewQuestion } from './reviewEvidenceStore';
 import { readScopePlans } from './scopePlanVisibility';
+import { readSessionObservations } from './sessionObservations';
 import { FactoryAccessVerifier, FactoryDraftStore, readControlConfig, readMachineControlConfig, readControlJson, KeyFetcher } from './factoryControl';
 
 export interface FactoryDashboardOptions {
@@ -20,6 +21,7 @@ export interface FactoryDashboardOptions {
   boardPaths?: string[];
   snapshotFile?: string;
   capacityFile?: string;
+  sessionObservationFile?: string;
   jobDirectory?: string;
   codeResults?: string;
   codePublications?: string;
@@ -77,6 +79,12 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
       if(!ticket?.detailKey||['completed','done'].includes(ticket.column.toLowerCase()))return send('Ticket unavailable or completed','text/plain',409);
       const detail=readTicketDetail(options.snapshotFile,ticket.detailKey).detail;return send(JSON.stringify(actions.resolveAuto(id,detail,ticket.title,await readControlJson(req))),'application/json',202);}
       catch{return send('Invalid routing decision, request or stale ticket','text/plain',400);}
+    }
+    if(pathname==='/api/session-observations'){
+      if(machine||!verifier||!control||!options.sessionObservationFile)return send('Session observations not configured','text/plain',404);
+      if(!await verifier.authorized(req.headers['cf-access-jwt-assertion']))return send('Authentication required','text/plain',401);
+      if(req.method!=='GET')return send('Method not allowed','text/plain',405);
+      return send(JSON.stringify(readSessionObservations(options.sessionObservationFile)),'application/json');
     }
     if(pathname==='/api/actions'){
       if(!verifier||!actions||!await verifier.authorized(req.headers['cf-access-jwt-assertion']))return send('Authentication required','text/plain',401);
@@ -198,7 +206,7 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
     const scopePlans=readScopePlans(options.scopePlans,boards,[options.jobDirectory,options.codeResults,options.codePublications,options.codeTests,options.publishQueue,options.publishResults].filter((d):d is string=>!!d));
     if(scopePlans.configured&&!scopePlans.available)warnings.push('Scope suggestion metadata unavailable.');
     if(scopePlans.partial||scopePlans.invalidRecords)warnings.push('Scope suggestion metadata is partial; unsafe or invalid records were omitted.');
-    send(JSON.stringify({ capacity, sessions, triage, executionJobs, scopePlans, generatedAt: Date.now(), mode: control ? 'supervised-drafts' : 'read-only', controlEnabled: !!control, daemon, boards, warning: warnings.join(' ') || undefined }), 'application/json');
+    send(JSON.stringify({ capacity, sessions, sessionObservationsConfigured: !machine && !!verifier && !!options.sessionObservationFile, triage, executionJobs, scopePlans, generatedAt: Date.now(), mode: control ? 'supervised-drafts' : 'read-only', controlEnabled: !!control, daemon, boards, warning: warnings.join(' ') || undefined }), 'application/json');
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
