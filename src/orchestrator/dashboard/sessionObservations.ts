@@ -17,7 +17,7 @@ export interface SessionObservationSnapshot {
   configured:boolean; available:boolean; capturedAt:string|null; stale:boolean; rows:SessionObservation[];
 }
 const unknownCapabilities = ():Capabilities => ({view:null,message:null,pause:null,resume:null});
-const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const HEX64 = /^[a-f0-9]{64}$/;
 function exact(value:unknown,required:string[],optional:string[]=[]):Record<string,unknown> {
   if(!value||typeof value!=='object'||Array.isArray(value))throw Error('Invalid observation object');
@@ -60,23 +60,51 @@ export function parseSessionObservations(raw:unknown,now=Date.now()):SessionObse
   });
   return {configured:true,available:true,capturedAt,stale,rows};
 }
-/** Read one bounded, private publisher-owned file. Never probe provider sessions or filesystem paths mentioned by data. */
-export function readSessionObservations(file?:string,now=Date.now()):SessionObservationSnapshot {
+/** No ownership assumptions on Windows: POSIX mode/UID checks are not ACL validation. */
+export function validSessionPublisherUid(value:unknown):value is number {
+  return typeof value==='number'&&Number.isInteger(value)&&value>=0&&value<0xffffffff;
+}
+function protectedAncestry(file:string,publisherUid:number):void {
+  const parentPath=path.dirname(file),root=path.parse(parentPath).root;
+  const ancestors=[root];
+  for(const name of path.relative(root,parentPath).split(path.sep).filter(Boolean)){
+    ancestors.push(path.join(ancestors[ancestors.length-1],name));
+  }
+  // An unrelated user able to rename any ancestor can substitute an entire
+  // otherwise-private directory. Trust only root and the configured publisher.
+  for(const directory of ancestors){
+    const stat=fs.lstatSync(directory);
+    if(!stat.isDirectory()||stat.isSymbolicLink()||(stat.mode&0o022)!==0||(stat.uid!==0&&stat.uid!==publisherUid))throw Error('Unsafe observation ancestry');
+    if(directory===parentPath&&(stat.uid!==publisherUid||(stat.mode&0o007)!==0))throw Error('Unsafe publisher directory');
+  }
+}
+function protectedFile(stat:fs.Stats,publisherUid:number):boolean {
+  return stat.isFile()&&!stat.isSymbolicLink()&&stat.nlink===1&&stat.uid===publisherUid&&
+    (stat.mode&0o027)===0&&stat.size>=1&&stat.size<=MAX_BYTES;
+}
+function sameFile(a:fs.Stats,b:fs.Stats):boolean {
+  return a.ino===b.ino&&a.dev===b.dev&&a.size===b.size&&a.uid===b.uid&&a.gid===b.gid&&
+    a.mode===b.mode&&a.nlink===b.nlink&&a.mtimeMs===b.mtimeMs&&a.ctimeMs===b.ctimeMs;
+}
+/** Read one bounded snapshot from a pinned, protected POSIX publisher. */
+export function readSessionObservations(file?:string,publisherUid?:number,now=Date.now()):SessionObservationSnapshot {
   const missing={configured:!!file,available:false,capturedAt:null,stale:true,rows:[]};
   if(!file)return missing;
   try {
+    if(process.platform==='win32'||typeof process.getuid!=='function'||!fs.constants.O_NOFOLLOW||!validSessionPublisherUid(publisherUid))throw Error('Protected publisher identity unavailable');
     if(!path.isAbsolute(file)||fs.realpathSync(file)!==path.resolve(file))throw Error('Unsafe observation path');
-    const parent=fs.lstatSync(path.dirname(file)),before=fs.lstatSync(file);
-    if(!parent.isDirectory()||parent.isSymbolicLink()||!before.isFile()||before.isSymbolicLink()||before.nlink!==1||before.size<1||before.size>MAX_BYTES||
-      (process.platform!=='win32'&&((parent.mode&0o022)!==0||(before.mode&0o022)!==0||before.uid!==parent.uid)))throw Error('Unsafe observation file');
-    const fd=fs.openSync(file,fs.constants.O_RDONLY|(fs.constants.O_NOFOLLOW||0));
+    protectedAncestry(file,publisherUid);
+    const before=fs.lstatSync(file);
+    if(!protectedFile(before,publisherUid))throw Error('Unsafe observation file');
+    const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);
     try {
       const current=fs.fstatSync(fd);
-      if(!current.isFile()||current.ino!==before.ino||current.dev!==before.dev||current.size!==before.size||current.nlink!==1)throw Error('Changing observation file');
+      if(!protectedFile(current,publisherUid)||!sameFile(before,current))throw Error('Changing observation file');
       const data=Buffer.alloc(current.size+1);let n=0;
       while(n<data.length){const got=fs.readSync(fd,data,n,data.length-n,n);if(!got)break;n+=got;}
       const end=fs.fstatSync(fd);
-      if(n!==current.size||end.size!==current.size||end.mtimeMs!==current.mtimeMs||end.ctimeMs!==current.ctimeMs)throw Error('Changing observation file');
+      if(n!==current.size||!protectedFile(end,publisherUid)||!sameFile(current,end))throw Error('Changing observation file');
+      protectedAncestry(file,publisherUid);
       return parseSessionObservations(JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(data.subarray(0,n))),now);
     }finally{fs.closeSync(fd);}
   }catch{return missing;}

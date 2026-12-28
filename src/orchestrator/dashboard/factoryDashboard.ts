@@ -22,6 +22,7 @@ export interface FactoryDashboardOptions {
   snapshotFile?: string;
   capacityFile?: string;
   sessionObservationFile?: string;
+  sessionObservationPublisherUid?: number;
   jobDirectory?: string;
   codeResults?: string;
   codePublications?: string;
@@ -84,7 +85,7 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
       if(machine||!verifier||!control||!options.sessionObservationFile)return send('Session observations not configured','text/plain',404);
       if(!await verifier.authorized(req.headers['cf-access-jwt-assertion']))return send('Authentication required','text/plain',401);
       if(req.method!=='GET')return send('Method not allowed','text/plain',405);
-      return send(JSON.stringify(readSessionObservations(options.sessionObservationFile)),'application/json');
+      return send(JSON.stringify(readSessionObservations(options.sessionObservationFile,options.sessionObservationPublisherUid)),'application/json');
     }
     if(pathname==='/api/actions'){
       if(!verifier||!actions||!await verifier.authorized(req.headers['cf-access-jwt-assertion']))return send('Authentication required','text/plain',401);
