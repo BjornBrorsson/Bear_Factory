@@ -8,6 +8,7 @@ import { readTicketDetail, TicketDetail } from './ticketDetails';
 import { readTicketTriage, TicketTriage } from './ticketTriage';
 import { TicketPublishQueue } from './ticketPublisher';
 import { readProviderCapacity } from './providerCapacity';
+import {DirectTicketLaneConfig,directLaneMatches,assertSeparateDirectLane} from './directTicketLane';
 
 export interface AutoRouterConfig {
   snapshotFile: string;
@@ -15,6 +16,7 @@ export interface AutoRouterConfig {
   publishQueue: string;
   publishResults: string;
   capacityFile?: string;
+  directLane?: DirectTicketLaneConfig;
 }
 export interface AutoRouterReport {
   considered: number;
@@ -120,9 +122,10 @@ function safeAction(action:TicketAction):boolean {
     action.ticketPath.split('/').every(p=>/^[\w .-]+$/.test(p)&&p!=='.'&&p!=='..'&&!p.startsWith('.'))&&sha(action.blobSha)&&Number.isFinite(Date.parse(action.requestedAt));
 }
 
-function conflicts(actions:StoredAction[],current:StoredAction):boolean {
+function conflicts(actions:StoredAction[],current:StoredAction,predecessorId?:string):boolean {
   return actions.some(a=>a.id!==current.id&&a.repository===current.repository&&a.ticketPath===current.ticketPath&&a.blobSha===current.blobSha&&
-    (a.publication!==undefined||['routed','pending'].includes(a.state)||(a.state==='awaiting-orchestration'&&
+    a.id!==predecessorId&&
+    (a.publication!==undefined||['routed','pending'].includes(a.state)||(['awaiting-orchestration','waiting-for-predecessor'].includes(a.state)&&
       (a.requestedAt<current.requestedAt||(a.requestedAt===current.requestedAt&&a.id<current.id)))));
 }
 
@@ -133,12 +136,13 @@ function conflicts(actions:StoredAction[],current:StoredAction):boolean {
  */
 export function processAutoQueue(config:AutoRouterConfig):AutoRouterReport {
   const roots=[config.inboxRoot,config.publishQueue,config.publishResults];
+  assertSeparateDirectLane(config.directLane,roots);
   if(!path.isAbsolute(config.snapshotFile)||roots.some(r=>!path.isAbsolute(r))||new Set(roots.map(r=>path.resolve(r))).size!==roots.length)throw new Error('Invalid Auto router configuration');
   for(const root of roots){if(fs.existsSync(root)&&!fs.lstatSync(root).isDirectory())throw new Error('Invalid Auto router data directory');}
   const report:AutoRouterReport={considered:0,selected:0,needsDecision:0,retried:0,deferred:0,errors:0};
-  const publisher=new TicketPublishQueue(config.publishQueue,config.publishResults),store=new TicketActionStore(config.inboxRoot,publisher);
+  const publisher=new TicketPublishQueue(config.publishQueue,config.publishResults),store=new TicketActionStore(config.inboxRoot,publisher,config.directLane);
   const actions=store.all().sort((a,b)=>a.requestedAt.localeCompare(b.requestedAt)||a.id.localeCompare(b.id));
-  const pending=actions.filter(a=>a.kind==='assign'&&a.value==='auto'&&(!a.route||a.route.state==='selected')&&!a.publication);
+  const pending=actions.filter(a=>a.kind==='assign'&&a.value==='auto'&&(!a.route||a.route.state==='selected')&&!a.publication&&a.state!=='blocked');
   if(!pending.length)return report;
   // Invalid/missing portfolio or triage is a transient sync failure. Leave the
   // owner requests untouched and let the next timer wake retry; never guess.
@@ -158,7 +162,7 @@ export function processAutoQueue(config:AutoRouterConfig):AutoRouterReport {
       // Re-read durable action state each time: prior iterations and the Dot may
       // have resolved or enqueued the same ticket while this timer was running.
       const currentActions=store.all();const live=currentActions.find(a=>a.id===action.id);
-      if(!live||live.publication||live.route?.state==='needs-decision'){report.deferred++;continue;}
+      if(!live||live.publication||live.route?.state==='needs-decision'||live.state==='blocked'){report.deferred++;continue;}
       const identity=identityForRejection(live);
       const boardMatches=boards.filter(b=>b.repository===live.repository&&b.board===live.project);
       const board=boardMatches.length===1?boardMatches[0]:undefined;
@@ -168,13 +172,20 @@ export function processAutoQueue(config:AutoRouterConfig):AutoRouterReport {
         const tickets=board.tickets?.filter(t=>board.ticketRoot+'/'+t.ticketPath===live.ticketPath)||[];
         if(tickets.length===1){const ticket=tickets[0];title=ticket.title;
           if(!explicitlyWritable(board))decision=park('This project has not explicitly enabled ticket writes. Enable write access for the project before routing.');
-          else if(ticket.blobSha!==live.blobSha||!ticket.detailKey)decision=park('Ticket changed after this Auto request or its verified detail is unavailable. Refresh and request Auto again.');
+          else if(!ticket.detailKey||ticket.blobSha!==live.blobSha&&!store.predecessor(live,ticket.blobSha||''))decision=park('Ticket changed after this Auto request or its verified detail is unavailable. Refresh and request Auto again.');
           else if(terminal.has(norm(ticket.column))||terminal.has(norm(ticket.status)))decision=park('Ticket has already been completed or closed.');
           else {
             // Read only exact current detail via the existing cache validator.
             try{
               detail=readTicketDetail(config.snapshotFile,ticket.detailKey).detail;
-              decision=evaluateAutoAssignment({action:live,board,ticket,detail,triage,conflict:conflicts(currentActions,live),freeProviderOffline});
+              const isDirect=directLaneMatches(config.directLane,live);
+              const previousComments=currentActions.filter(a=>a.kind==='comment'&&a.repository===live.repository&&a.project===live.project&&a.ticketPath===live.ticketPath&&a.requestedAt<live.requestedAt&&a.blobSha===live.blobSha);
+              // Never prematurely resolve Auto while its preceding owner comment
+              // is being committed or the portfolio still shows the pre-comment blob.
+              if(isDirect&&previousComments.some(a=>a.publicationLane==='direct'&&(a.state==='direct-queued'||a.state==='committed'&&a.directReceipt?.afterBlobSha!==ticket.blobSha))){report.deferred++;continue;}
+              const predecessor=store.predecessor(live,detail.blobSha);
+              decision=evaluateAutoAssignment({action:predecessor?{...live,blobSha:detail.blobSha}:live,board,ticket,detail,triage,conflict:conflicts(currentActions,live,predecessor?.id),freeProviderOffline});
+              if(decision.state==='selected'&&isDirect)decision={...decision,reason:decision.reason.replace('Queue assignment PR only','Queue audited direct Markdown assignment only')};
             }catch{decision=park('The exact current ticket-detail cache could not be verified. Refresh the portfolio and request Auto again.');}
           }
         }

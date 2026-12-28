@@ -5,7 +5,8 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { hasFreeModel } from '../adapters/devinCliAdapter';
 import { credential, github, GitHubError, TicketPublishProject } from '../dashboard/ticketPublisher';
-import { ExecutionJobSpec, deriveExecutionPrompt } from '../dashboard/jobIntake';
+import { ExecutionJobSpec, deriveExecutionPrompt, validOwnerFeedback, ownerFeedbackSuffix } from '../dashboard/jobIntake';
+import type { DirectTicketResult } from '../dashboard/directTicketActions';
 import { TicketParser } from '../../ticketParser';
 import { runFreeTicketReviewer, TicketReviewRunner, ReviewResponse, TicketReviewResult } from './ticketReviewWorker';
 
@@ -24,9 +25,9 @@ const unsafePath=/(?:^|\/)(?:\.[^/]+|node_modules|vendor|dist|build|release|depl
 const blob=(s:string)=>createHash('sha1').update('blob '+Buffer.byteLength(s)+'\0').update(s).digest('hex');
 export type CandidateState='deferred'|'blocked'|'candidate-ready';
 export interface CodeCandidateResult {schemaVersion:1;id:string;state:CandidateState;message:string;checkedAt:string;implementationSessionId?:string;reviewSessionId?:string;}
-export interface CodeCandidateEvidence {schemaVersion:1;id:string;repository:string;revision:string;ticketBlobSha:string;path:string;originalBlobSha:string;candidateBlobSha:string;diff:string;before:string;after:string;implementationSessionId:string;reviewSessionId:string;createdAt:string;review:ReviewResponse;}
+export interface CodeCandidateEvidence {schemaVersion:1;id:string;repository:string;revision:string;ticketBlobSha:string;path:string;originalBlobSha:string;candidateBlobSha:string;diff:string;before:string;after:string;implementationSessionId:string;implementationStartedAt:number;implementationFinishedAt:number;reviewSessionId:string;createdAt:string;review:ReviewResponse;}
 export interface CodeProject extends TicketPublishProject {repositoryId:number;codeCandidatesEnabled:true;}
-export interface CodeCandidateConfig {schemaVersion:1;enabled:boolean;projects:CodeProject[];jobsDirectory:string;resultsDirectory:string;evidenceDirectory:string;reviewResults:string;runner:TicketReviewRunner;}
+export interface CodeCandidateConfig {schemaVersion:1;enabled:boolean;projects:CodeProject[];jobsDirectory:string;resultsDirectory:string;evidenceDirectory:string;reviewResults:string;directResults?:string;runner:TicketReviewRunner;}
 export interface GeneratorReceipt {sessionId:string;startedAt:number;finishedAt:number;diff:string;}
 export type ReadOnlyGitHub=(suffix:string)=>Promise<any>;
 export type ValidateAndApply=(diff:string,filename:string,original:string)=>{diff:string;after:string};
@@ -57,17 +58,18 @@ function atomic(file:string,value:unknown,mode=0o640){
  const temp=file+'.'+randomUUID()+'.tmp';fs.writeFileSync(temp,JSON.stringify(value),{mode,flag:'wx'});
  fs.renameSync(temp,file);
 }
-function jobValid(job:any):job is ExecutionJobSpec{
- return !!job&&job.schemaVersion===1&&uuid(job.id)&&job.actionId===job.id&&job.state==='queued'&&typeof job.project==='string'&&job.project.length<160&&repoName(job.repository)&&sha(job.revision)&&sha(job.blobSha)&&safeBranch(job.baseBranch)&&job.provider==='devin-cli'&&job.model==='swe-2-1-medium'&&job.requiresLiveFreeEntitlement===true&&typeof job.ticketPath==='string'&&job.ticketPath.endsWith('.md')&&job.ticketPath.split('/').every((s:string)=>s&&s!=='.'&&s!=='..'&&!/[\\\x00-\x1f]/.test(s))&&typeof job.sourceMarkdown==='string'&&Buffer.byteLength(job.sourceMarkdown)<=MAX_SOURCE&&blob(job.sourceMarkdown)===job.blobSha&&typeof job.objective==='string'&&job.objective.length>0&&job.objective.length<=12000&&Array.isArray(job.acceptanceCriteria)&&job.acceptanceCriteria.length>0&&job.acceptanceCriteria.length<=30&&job.acceptanceCriteria.every((v:any)=>typeof v==='string'&&v.trim()&&v.length<=1000)&&!!job.assignment&&sha(job.assignment.baseSha)&&sha(job.assignment.headSha)&&sha(job.assignment.mergeSha)&&typeof job.assignment.reviewSessionId==='string'&&job.assignment.reviewSessionId.length>0&&job.assignment.reviewSessionId.length<200&&typeof job.assignment.publicationUrl==='string'&&job.assignment.publicationUrl.startsWith('https://github.com/'+job.repository+'/pull/')&&/^\d+$/.test(job.assignment.publicationUrl.slice(('https://github.com/'+job.repository+'/pull/').length))&&Number.isFinite(Date.parse(job.createdAt));
+export function jobValid(job:any):job is ExecutionJobSpec{
+ return !!job&&job.schemaVersion===1&&uuid(job.id)&&job.actionId===job.id&&job.state==='queued'&&typeof job.project==='string'&&job.project.length<160&&repoName(job.repository)&&sha(job.revision)&&sha(job.blobSha)&&safeBranch(job.baseBranch)&&job.provider==='devin-cli'&&job.model==='swe-2-1-medium'&&job.requiresLiveFreeEntitlement===true&&typeof job.ticketPath==='string'&&job.ticketPath.endsWith('.md')&&job.ticketPath.split('/').every((s:string)=>s&&s!=='.'&&s!=='..'&&!/[\\\x00-\x1f]/.test(s))&&typeof job.sourceMarkdown==='string'&&Buffer.byteLength(job.sourceMarkdown)<=MAX_SOURCE&&blob(job.sourceMarkdown)===job.blobSha&&typeof job.objective==='string'&&job.objective.length>0&&job.objective.length<=12000&&Array.isArray(job.acceptanceCriteria)&&job.acceptanceCriteria.length>0&&job.acceptanceCriteria.length<=30&&job.acceptanceCriteria.every((v:any)=>typeof v==='string'&&v.trim()&&v.length<=1000)&&assignmentValid(job)&&Number.isFinite(Date.parse(job.createdAt));
 }
-async function liveBase(job:ExecutionJobSpec,project:CodeProject,read:ReadOnlyGitHub){
+function assignmentValid(job:any):boolean {const a=job.assignment;if(!a||!sha(a.baseSha))return false;if(a.kind==='direct')return sha(a.commitSha)&&a.commitSha!==a.baseSha&&sha(a.beforeBlobSha)&&sha(a.afterBlobSha)&&a.beforeBlobSha!==a.afterBlobSha&&a.afterBlobSha===job.blobSha&&sha(a.requestedBlobSha)&&Number.isFinite(Date.parse(a.checkedAt))&&Date.parse(a.checkedAt)<=Date.parse(job.createdAt)&&a.publicationUrl===undefined&&a.headSha===undefined&&a.mergeSha===undefined&&a.reviewSessionId===undefined&&(a.ownerFeedback===undefined?a.beforeBlobSha===a.requestedBlobSha:validOwnerFeedback(a.ownerFeedback)&&(a.beforeBlobSha===a.requestedBlobSha||a.ownerFeedback.beforeBlobSha===a.requestedBlobSha)&&a.ownerFeedback.afterBlobSha===a.beforeBlobSha&&Date.parse(a.ownerFeedback.checkedAt)<=Date.parse(a.checkedAt)&&a.ownerFeedback.id!==job.id);return (a.kind===undefined||a.kind==='pull-request')&&a.ownerFeedback===undefined&&sha(a.headSha)&&sha(a.mergeSha)&&typeof a.reviewSessionId==='string'&&a.reviewSessionId.length>0&&a.reviewSessionId.length<200&&typeof a.publicationUrl==='string'&&a.publicationUrl.startsWith('https://github.com/'+job.repository+'/pull/')&&/^\d+$/.test(a.publicationUrl.slice(('https://github.com/'+job.repository+'/pull/').length));}
+export async function liveBase(job:ExecutionJobSpec,project:CodeProject,read:ReadOnlyGitHub){
  const repo=await read('');
  if(repo.private!==true||repo.id!==project.repositoryId||repo.full_name!==job.repository||repo.default_branch!==job.baseBranch||repo.archived!==false)defer('Private repository identity or default branch does not match the execution job.');
  const commit=await read('/commits/'+encodeURIComponent(job.baseBranch));
  if(commit.sha!==job.revision||!sha(commit.commit?.tree?.sha))defer('Default branch advanced since intake. A new revision-bound job is required.');
  return commit.commit.tree.sha as string;
 }
-async function verifiedText(read:ReadOnlyGitHub,treeSha:string,filename:string,limit:number){
+export async function verifiedText(read:ReadOnlyGitHub,treeSha:string,filename:string,limit:number){
  const parts=filename.split('/');
  let tree=treeSha;
  for(let i=0;i<parts.length;i++){
@@ -89,26 +91,35 @@ async function verifiedText(read:ReadOnlyGitHub,treeSha:string,filename:string,l
 function reviewReceiptMatches(job:ExecutionJobSpec,r:TicketReviewResult){
  return r.id===job.id&&r.state==='merged'&&r.headSha===job.assignment.headSha&&r.baseSha===job.assignment.baseSha&&r.mergeSha===job.assignment.mergeSha&&r.reviewSessionId===job.assignment.reviewSessionId;
 }
+function directReceiptMatches(job:ExecutionJobSpec,r:DirectTicketResult):boolean {const a=job.assignment;return a.kind==='direct'&&r.id===job.id&&r.state==='committed'&&r.repository===job.repository&&r.ticketPath===job.ticketPath&&r.requestedBlobSha===a.requestedBlobSha&&r.beforeBlobSha===a.beforeBlobSha&&r.afterBlobSha===a.afterBlobSha&&r.baseSha===a.baseSha&&r.commitSha===a.commitSha&&r.checkedAt===a.checkedAt;}
+function predecessorReceiptMatches(job:ExecutionJobSpec,r?:DirectTicketResult):boolean {const f=job.assignment.kind==='direct'?job.assignment.ownerFeedback:undefined;return f?!!r&&r.id===f.id&&r.state==='committed'&&r.repository===job.repository&&r.ticketPath===job.ticketPath&&r.requestedBlobSha===f.beforeBlobSha&&r.beforeBlobSha===f.beforeBlobSha&&r.afterBlobSha===f.afterBlobSha&&r.baseSha===f.baseSha&&r.commitSha===f.commitSha&&r.checkedAt===f.checkedAt:!r;}
+/** Prove exact assignment-only Git history, no PR or reviewer claim. */
+export async function verifyLiveDirectAssignment(job:ExecutionJobSpec,read:ReadOnlyGitHub){const a=job.assignment;if(a.kind!=='direct')defer('Direct metadata evidence required.');
+ const ancestor=async(from:string,to:string)=>{if(from===to)return;const comparison=await read('/compare/'+from+'...'+to);if(comparison.status!=='ahead'||comparison.base_commit?.sha!==from||comparison.merge_base_commit?.sha!==from||!Number.isSafeInteger(comparison.ahead_by)||comparison.ahead_by<1)defer('Direct metadata commit is not a verified ancestor of the pinned revision.');};
+ const inventory=async(tree:string)=>{const t=await read('/git/trees/'+tree+'?recursive=1');if(t.sha!==tree||t.truncated!==false||!Array.isArray(t.tree)||t.tree.length>100000)defer('Direct assignment tree inventory incomplete.');const entries=new Map<string,{mode:string;type:string;sha:string}>();for(const e of t.tree){if(typeof e.path!=='string'||entries.has(e.path)||!sha(e.sha)||typeof e.mode!=='string'||typeof e.type!=='string')defer('Ambiguous direct assignment tree inventory.');entries.set(e.path,{mode:e.mode,type:e.type,sha:e.sha});}return entries;};
+ const exactChange=async(baseSha:string,commitSha:string,beforeSha:string,afterSha:string,transform:(before:string)=>string)=>{const base=await read('/git/commits/'+baseSha),commit=await read('/git/commits/'+commitSha);if(base.sha!==baseSha||!sha(base.tree?.sha)||commit.sha!==commitSha||!sha(commit.tree?.sha)||commit.parents?.length!==1||commit.parents[0].sha!==baseSha)defer('Direct metadata parent or tree no longer matches.');const before=await verifiedText(read,base.tree.sha,job.ticketPath,MAX_SOURCE),after=await verifiedText(read,commit.tree.sha,job.ticketPath,MAX_SOURCE);if(before.sha!==beforeSha||after.sha!==afterSha||transform(before.text)!==after.text)defer('Direct metadata does not deterministically match the authorized operation.');const prior=await inventory(base.tree.sha),next=await inventory(commit.tree.sha);if(prior.size!==next.size)defer('Direct metadata touched unrelated paths.');for(const [p,entry]of prior){const expected=p===job.ticketPath?{...entry,sha:afterSha}:entry;const actual=next.get(p);if(!actual||actual.mode!==expected.mode||actual.type!==expected.type||actual.sha!==expected.sha&&!(actual.type==='tree'&&job.ticketPath.startsWith(p+'/')))defer('Direct metadata touched unrelated paths.');}return after.text;};
+ await ancestor(a.commitSha,job.revision);if(a.ownerFeedback){const f=a.ownerFeedback;await ancestor(f.commitSha,a.baseSha);await exactChange(f.baseSha,f.commitSha,f.beforeBlobSha,f.afterBlobSha,b=>b.trimEnd()+ownerFeedbackSuffix(f));}
+ const text=await exactChange(a.baseSha,a.commitSha,a.beforeBlobSha,a.afterBlobSha,b=>TicketParser.updateTicketAssignee(b,'devin-cli'));if(text!==job.sourceMarkdown)defer('Direct assignment blob differs from pinned ticket.');
+}
 function result(id:string,state:CandidateState,message:string,extra:Partial<CodeCandidateResult>={}):CodeCandidateResult{return {schemaVersion:1,id,state,message,checkedAt:new Date().toISOString(),...extra};}
 /** Read-only generation: verifies live repository, exact assignment receipt and current ticket; gives
  * one tracked source file to a free isolated model, validates its patch and asks a distinct reviewer.
  * Does not execute repository code, run tests, create PRs, or merge; candidate evidence stays private. */
-export async function prepareCodeCandidate(params:{job:ExecutionJobSpec;project:CodeProject;assignmentReview:TicketReviewResult;read:ReadOnlyGitHub;generate:GeneratePatch;apply:ValidateAndApply;review:ReviewPatch}):Promise<{result:CodeCandidateResult;evidence?:CodeCandidateEvidence}>{
- const {job,project,assignmentReview,read,generate,apply,review}=params;
+export async function prepareCodeCandidate(params:{job:ExecutionJobSpec;project:CodeProject;assignmentReview?:TicketReviewResult;assignmentDirect?:DirectTicketResult;feedbackDirect?:DirectTicketResult;read:ReadOnlyGitHub;generate:GeneratePatch;apply:ValidateAndApply;review:ReviewPatch}):Promise<{result:CodeCandidateResult;evidence?:CodeCandidateEvidence}>{
+ const {job,project,assignmentReview,assignmentDirect,feedbackDirect,read,generate,apply,review}=params;
  try{
-  if(!jobValid(job)||project.codeCandidatesEnabled!==true||project.writeEnabled!==true||project.repository!==job.repository||project.name!==job.project||!Number.isSafeInteger(project.repositoryId)||!reviewReceiptMatches(job,assignmentReview))throw new Error('Job or review receipt mismatch');
+  if(!jobValid(job)||project.codeCandidatesEnabled!==true||project.writeEnabled!==true||project.repository!==job.repository||project.name!==job.project||!Number.isSafeInteger(project.repositoryId)||!predecessorReceiptMatches(job,feedbackDirect)||!(job.assignment.kind==='direct'?!!assignmentDirect&&!assignmentReview&&directReceiptMatches(job,assignmentDirect):!!assignmentReview&&!assignmentDirect&&reviewReceiptMatches(job,assignmentReview)))throw new Error('Job or assignment receipt mismatch');
   const filename=eligibleSourcePath(job);
   if(sensitive.test(job.sourceMarkdown)||sensitive.test(job.objective)||job.acceptanceCriteria.some(s=>sensitive.test(s)))defer('Possible credential in the ticket. No model was contacted.');
   const tree=await liveBase(job,project,read);
-  const number=job.assignment.publicationUrl.slice(('https://github.com/'+job.repository+'/pull/').length);
-  const pr=await read('/pulls/'+number);
-  if(pr.merged!==true||pr.merge_commit_sha!==job.assignment.mergeSha||pr.head?.sha!==job.assignment.headSha||pr.head?.repo?.full_name!==job.repository||pr.base?.repo?.full_name!==job.repository||pr.base?.ref!==job.baseBranch)defer('GitHub no longer verifies the exact assignment publication.');
+  if(job.assignment.kind==='direct'){if(/^ART[-_]/i.test(job.ticketId)||/\b(?:art(?:work| assets?| direction)?|visual assets?|3d models?|character models?|environment assets?|concept art|textures?|rigging|animation|voiceover|voice acting|audio production|music production|rendering|sculpt(?:ing)?|Tripo3D|ElevenLabs)\b/i.test([job.objective,...job.acceptanceCriteria].join('\n')))defer('Creative or media work cannot enter direct code execution.');await verifyLiveDirectAssignment(job,read);}
+  else {const number=job.assignment.publicationUrl.slice(('https://github.com/'+job.repository+'/pull/').length);const pr=await read('/pulls/'+number);if(pr.merged!==true||pr.merge_commit_sha!==job.assignment.mergeSha||pr.head?.sha!==job.assignment.headSha||pr.head?.repo?.full_name!==job.repository||pr.base?.repo?.full_name!==job.repository||pr.base?.ref!==job.baseBranch)defer('GitHub no longer verifies the exact assignment publication.');}
   const ticket=await verifiedText(read,tree,job.ticketPath,MAX_SOURCE);
   if(ticket.sha!==job.blobSha||ticket.text!==job.sourceMarkdown)defer('Current ticket blob differs from the verified job.');
   if(!project.ticketRoot||!job.ticketPath.startsWith(project.ticketRoot+'/'))defer('Current ticket is outside the configured ticket root.');
   const relative=job.ticketPath.slice(project.ticketRoot.length+1),virtual=path.resolve('virtual-candidate-board');
-  const parsed=TicketParser.parse(path.resolve(virtual,relative),ticket.text,virtual,relative.split('/')[0],null);
-  const promptEvidence=deriveExecutionPrompt(ticket.text,parsed.title,parsed.summary);
+  const parsed=TicketParser.parse(path.resolve(virtual,relative),ticket.text.split(/^## Factory comment \(/m)[0],virtual,relative.split('/')[0],null);
+  const promptEvidence=deriveExecutionPrompt(ticket.text,parsed.title,parsed.summary,job.assignment.kind==='direct'?job.assignment.ownerFeedback:undefined);
   if(parsed.id!==job.ticketId||parsed.assignee!=='devin-cli'||!['ready','backlog','assistance required','todo','to do','unassigned'].includes(parsed.status.trim().toLowerCase().replace(/[-_]+/g,' ').replace(/\s+/g,' '))||!promptEvidence.eligible||promptEvidence.objective!==job.objective||JSON.stringify(promptEvidence.acceptanceCriteria)!==JSON.stringify(job.acceptanceCriteria))defer('Verified ticket no longer derives the exact technical execution objective and acceptance criteria.');
 
   const source=await verifiedText(read,tree,filename,MAX_SOURCE);
@@ -126,7 +137,7 @@ export async function prepareCodeCandidate(params:{job:ExecutionJobSpec;project:
   const meta={implementationSessionId:receipt.sessionId,reviewSessionId:independent.sessionId};
   if(!independent.sessionId||independent.sessionId===receipt.sessionId||independent.sessionId===job.assignment.reviewSessionId||independent.startedAt<receipt.finishedAt||independent.finishedAt<independent.startedAt||independent.approved!==true||!Array.isArray(independent.criteria)||!independent.criteria.length||independent.criteria.some(c=>c.passed!==true)||!Array.isArray(independent.blockingFindings)||independent.blockingFindings.length)return {result:result(job.id,'blocked','Independent reviewer did not approve the candidate.',meta)};
   await liveBase(job,project,read);
-  return {result:result(job.id,'candidate-ready','Exact one-file candidate independently reviewed. Tests and PR publication are still required.',meta),evidence:{schemaVersion:1,id:job.id,repository:job.repository,revision:job.revision,ticketBlobSha:job.blobSha,path:filename,originalBlobSha:source.sha,candidateBlobSha:blob(candidate.after),diff:candidate.diff,before:source.text,after:candidate.after,implementationSessionId:receipt.sessionId,reviewSessionId:independent.sessionId,createdAt:new Date().toISOString(),review:independent}};
+  return {result:result(job.id,'candidate-ready','Exact one-file candidate independently reviewed. Tests and PR publication are still required.',meta),evidence:{schemaVersion:1,id:job.id,repository:job.repository,revision:job.revision,ticketBlobSha:job.blobSha,path:filename,originalBlobSha:source.sha,candidateBlobSha:blob(candidate.after),diff:candidate.diff,before:source.text,after:candidate.after,implementationSessionId:receipt.sessionId,implementationStartedAt:receipt.startedAt,implementationFinishedAt:receipt.finishedAt,reviewSessionId:independent.sessionId,createdAt:new Date().toISOString(),review:independent}};
  }catch(e){return {result:result(typeof job?.id==='string'&&uuid(job.id)?job.id:'invalid',e instanceof Deferred?'deferred':'blocked',e instanceof Deferred?e.message:e instanceof GitHubError?'GitHub API status '+e.status+'; no candidate committed.':'Candidate scope, live evidence, generation or review could not be verified. No code was published.')};}
 }
 /** Provider model sees only the bounded prompt. The working directory is freshly made empty
@@ -158,8 +169,9 @@ export function applySingleFilePatch(diff:string,filename:string,original:string
 
 export async function processCodeCandidateQueue(config:CodeCandidateConfig,apply:ValidateAndApply):Promise<number>{
  if(config.schemaVersion!==1||config.enabled!==true||!Array.isArray(config.projects)||config.projects.length>50)throw new Error('Code candidate worker is not enabled');
- const dirs=[config.jobsDirectory,config.resultsDirectory,config.evidenceDirectory,config.reviewResults];if(new Set(dirs.map(d=>path.resolve(d))).size!==4)throw new Error('Distinct coordinator directories required');
+ const dirs=[config.jobsDirectory,config.resultsDirectory,config.evidenceDirectory,config.reviewResults,...config.directResults?[config.directResults]:[]];if(new Set(dirs.map(d=>path.resolve(d))).size!==dirs.length)throw new Error('Distinct coordinator directories required');
  privateDirectory(config.jobsDirectory);privateDirectory(config.resultsDirectory,true);privateDirectory(config.evidenceDirectory,true);privateDirectory(config.reviewResults,true);if(process.platform==='linux'&&(fs.lstatSync(config.evidenceDirectory).mode&0o077)!==0)throw new Error('Candidate evidence must be root-only');
+ if(config.directResults)privateDirectory(config.directResults,true);
  if(process.platform!=='linux'||process.getuid?.()!==0)throw new Error('Root coordinator required; model runs unprivileged');
  for(const entry of fs.readdirSync(config.jobsDirectory,{withFileTypes:true}).filter(e=>e.isFile()&&/^job-[a-f0-9-]{36}\.json$/i.test(e.name)).sort((a,b)=>a.name.localeCompare(b.name))){
   const id=entry.name.slice(4,-5);if(!uuid(id))continue;
@@ -169,9 +181,11 @@ export async function processCodeCandidateQueue(config:CodeCandidateConfig,apply
   try{
    const job=regular<ExecutionJobSpec>(path.join(config.jobsDirectory,entry.name)),matches=config.projects.filter(p=>p.repository===job.repository&&p.name===job.project&&p.codeCandidatesEnabled===true);
    if(!jobValid(job)||job.id!==id||matches.length!==1)throw new Error('Job is outside explicit candidate scope');
-   const review=regular<TicketReviewResult>(path.join(config.reviewResults,'review-'+id+'.json'),65536),project=matches[0];
+   let assignmentReview:TicketReviewResult|undefined,assignmentDirect:DirectTicketResult|undefined,feedbackDirect:DirectTicketResult|undefined;
+   if(job.assignment.kind==='direct'){if(!config.directResults)throw new Error('Direct receipt lane is not configured');const receipt=(actionId:string)=>{const receiptFile=path.join(config.directResults!,'direct-result-'+actionId+'.json'),intentFile=path.join(config.directResults!,'direct-intent-'+actionId+'.json');for(const f of [receiptFile,intentFile]){const s=fs.lstatSync(f);if(!s.isFile()||s.uid!==0||(s.mode&0o022)!==0)throw new Error('Direct receipt is not protected');}const r=regular<DirectTicketResult>(receiptFile,65536),intent=regular<DirectTicketResult>(intentFile,65536);if((['id','repository','ticketPath','requestedBlobSha','beforeBlobSha','afterBlobSha','baseSha','commitSha'] as const).some(k=>intent[k]!==r[k]))throw new Error('Direct intent mismatch');return r;};assignmentDirect=receipt(id);if(job.assignment.ownerFeedback)feedbackDirect=receipt(job.assignment.ownerFeedback.id);}else assignmentReview=regular<TicketReviewResult>(path.join(config.reviewResults,'review-'+id+'.json'),65536);
+   const project=matches[0];
    const token=credential(project);
-   const candidate=await prepareCodeCandidate({job,project,assignmentReview:review,read:suffix=>github(project.repository,token,'GET',suffix),generate:prompt=>runFreeCodeGenerator(config.runner,prompt),apply,review:prompt=>runFreeTicketReviewer(config.runner,prompt)});
+   const candidate=await prepareCodeCandidate({job,project,assignmentReview,assignmentDirect,feedbackDirect,read:suffix=>github(project.repository,token,'GET',suffix),generate:prompt=>runFreeCodeGenerator(config.runner,prompt),apply,review:prompt=>runFreeTicketReviewer(config.runner,prompt)});
    if(candidate.evidence)atomic(path.join(config.evidenceDirectory,'candidate-'+id+'.json'),candidate.evidence,0o600);
    atomic(resultFile,candidate.result);
   }catch{atomic(resultFile,result(id,'blocked','Worker could not verify the protected job and receipt; no code was published.'));}

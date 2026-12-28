@@ -6,27 +6,32 @@ import { hasTicketDetail, readTicketDetail, ticketDetailKey } from '../dashboard
 import { readTicketTriage } from '../dashboard/ticketTriage';
 import { TicketActionStore } from '../dashboard/ticketActions';
 import { TicketPublishQueue } from '../dashboard/ticketPublisher';
+import { DirectTicketLaneConfig, validateDirectTicketLane, assertSeparateDirectLane, directLaneMatches } from '../dashboard/directTicketLane';
 
 export interface ApplyConfig {
- spoolDir:string;resultDir:string;spoolOwnerUid:number;actorIds:number[];repositories:string[];snapshotFile:string;inboxRoot:string;publishQueue:string;publishResults:string;maxSnapshotAgeMinutes:number;
+ spoolDir:string;resultDir:string;spoolOwnerUid:number;actorIds:number[];repositories:string[];snapshotFile:string;inboxRoot:string;publishQueue:string;publishResults:string;maxSnapshotAgeMinutes:number;directLane?:DirectTicketLaneConfig;
 }
 export function applyConfig(input:unknown):ApplyConfig{
- const v=exactObject(input,['spoolDir','resultDir','spoolOwnerUid','actorIds','repositories','snapshotFile','inboxRoot','publishQueue','publishResults','maxSnapshotAgeMinutes']);
+ const keys=['spoolDir','resultDir','spoolOwnerUid','actorIds','repositories','snapshotFile','inboxRoot','publishQueue','publishResults','maxSnapshotAgeMinutes'];
+ const v=exactObject(input,input&&typeof input==='object'&&Object.prototype.hasOwnProperty.call(input,'directLane')?[...keys,'directLane']:keys);
  if(typeof v.spoolOwnerUid!=='number'||!Number.isSafeInteger(v.spoolOwnerUid)||v.spoolOwnerUid<0||!Array.isArray(v.actorIds)||!v.actorIds.length||v.actorIds.length>12||!v.actorIds.every(isPositiveInt)||!Array.isArray(v.repositories)||v.repositories.length>50||!v.repositories.every(isRepo)||!isPositiveInt(v.maxSnapshotAgeMinutes)||v.maxSnapshotAgeMinutes>120)throw Error('invalid-apply-config');
  const fields=['spoolDir','resultDir','snapshotFile','inboxRoot','publishQueue','publishResults'] as const;
  const paths=Object.fromEntries(fields.map(k=>[k,absolute(v[k])])) as Pick<ApplyConfig,typeof fields[number]>;
  if(new Set(Object.values(paths)).size!==fields.length)throw Error('invalid-spool-layout');
- return {...paths,spoolOwnerUid:v.spoolOwnerUid,actorIds:v.actorIds,repositories:v.repositories,maxSnapshotAgeMinutes:v.maxSnapshotAgeMinutes};
+ const directLane=v.directLane===undefined?undefined:validateDirectTicketLane(v.directLane as DirectTicketLaneConfig);
+ assertSeparateDirectLane(directLane,Object.values(paths));
+ if(directLane?.projects.some(p=>!(v.repositories as string[]).includes(p.repository)))throw Error('direct-lane-outside-repositories');
+ return {...paths,spoolOwnerUid:v.spoolOwnerUid,actorIds:v.actorIds,repositories:v.repositories,maxSnapshotAgeMinutes:v.maxSnapshotAgeMinutes,directLane};
 }
 const complete=(t:{column:string;status:string})=>['completed','done','closed','resolved'].some(s=>t.column.toLowerCase()===s||t.status.toLowerCase()===s);
 const privateBoard=(board:PortfolioSnapshotBoard,config:ApplyConfig)=>!!board.repository&&config.repositories.includes(board.repository)&&board.repoStatus?.private===true;
 function freshBoard(board:PortfolioSnapshotBoard,config:ApplyConfig,now:number):boolean{const time=Date.parse(board.asOf);return Number.isFinite(time)&&time<=now+120000&&now-time<=config.maxSnapshotAgeMinutes*60000;}
 const actionState=(state:string):BridgeResult['state']=>{
- if(['accepted','awaiting-orchestration','queued','published','failed','pending','routed','selected','needs-decision','waiting','blocked','merged','review-approved'].includes(state))return state as BridgeResult['state'];
+ if(['accepted','awaiting-orchestration','queued','published','failed','pending','routed','selected','needs-decision','waiting','blocked','merged','review-approved','direct-queued','waiting-for-predecessor','committed','reconciled'].includes(state))return state as BridgeResult['state'];
  // Only a fixed non-sensitive vocabulary can leave the VM; unknown review states are not guessed.
  return 'pending';
 };
-export function applyCommand(e:VerifiedCommand,config:ApplyConfig,now=Date.now()):BridgeResult{
+export function applyCommand(e:VerifiedCommand,config:ApplyConfig,now=Date.now(),internalRequestTime?:number):BridgeResult{
  const command=e.command,resultBase={version:1 as const,id:command.id,action:command.action,commandDigest:e.commandDigest,processedAt:new Date(now).toISOString()};
  const result=(state:BridgeResult['state'],code:BridgeResult['code'],extra:Partial<BridgeResult>={}):BridgeResult=>({...resultBase,state,code,...extra});
  if(!config.actorIds.includes(e.actorId))return result('rejected','scope-denied');
@@ -59,11 +64,11 @@ export function applyCommand(e:VerifiedCommand,config:ApplyConfig,now=Date.now()
    return result('ok','find-ticket',{ticket:{repository:command.repository,ticketId:command.ticketId,column:safeTicketLabel(ticket.column)?ticket.column:null,assignee:safeTicketLabel(ticket.assignee)?ticket.assignee:null,detailKey:pair?ticket.detailKey!:null,blobSha:pair?ticket.blobSha!:null,writeEnabled:board.writeEnabled,triage}});
   }
   const publisher=new TicketPublishQueue(config.publishQueue,config.publishResults);
-  const actions=new TicketActionStore(config.inboxRoot,publisher);
+  const actions=new TicketActionStore(config.inboxRoot,publisher,config.directLane);
   if(command.action==='action-status'){
-   const action=actions.all().find(a=>a.id===command.actionId&&boards.some(b=>b.repository===a.repository));
-   if(!action)return result('not-found','not-found');
-   const agent=action.kind==='assign'&&typeof (action.route?.agent||action.value)==='string'&&(bridgeAgents as readonly string[]).includes(action.route?.agent||action.value)?action.route?.agent||action.value:null;
+   const action=actions.status(command.actionId);
+   if(!action||!boards.some(b=>b.repository===action.repository))return result('not-found','not-found');
+   const agent=action.kind==='assign'&&typeof (action.reconciliation?.agent||action.route?.agent||action.value)==='string'&&(bridgeAgents as readonly string[]).includes(action.reconciliation?.agent||action.route?.agent||action.value)?action.reconciliation?.agent||action.route?.agent||action.value:null;
    return result(actionState(action.state),'action-status',agent?{agent}:{});
   }
   const eligible=boards.filter(b=>b.repository===command.repository&&b.mode==='tickets'&&b.writeEnabled===true);
@@ -81,25 +86,43 @@ export function applyCommand(e:VerifiedCommand,config:ApplyConfig,now=Date.now()
   if(current.length!==1)return result('rejected','scope-denied');
   // Existing store binds the request ID, exact ticket, kind, value and blob and queues PR-based publication.
   // Auto is only an orchestration request; this worker never starts an agent or merges anything.
-  if(publisher.status(command.id)&&!actions.list().some(a=>a.id===command.id))return result('rejected','request-rejected');
-  actions.request(command.action,detail.board,detail.ticket.title,detail.detail,{requestId:command.id,value:command.value});
-  return result(command.action==='assign'&&command.value==='auto'?'awaiting-orchestration':'queued',command.action==='assign'?'assignment-request':'comment-request');
+  const priorLegacy=publisher.status(command.id),direct=directLaneMatches(config.directLane,{project:detail.board,repository:detail.detail.repository})&&!priorLegacy;
+  const priorDirect=direct&&new TicketPublishQueue(config.directLane!.queue,config.directLane!.results).status(command.id);
+  if((priorLegacy||priorDirect)&&!actions.list().some(a=>a.id===command.id))return result('rejected','request-rejected');
+  const saved=actions.request(command.action,detail.board,detail.ticket.title,detail.detail,{requestId:command.id,value:command.value},internalRequestTime);
+  // The exact action is durable at this point. Do not let a global receipt scan or
+  // a transient status read turn this accepted request into an immutable rejection.
+  const fallback=command.action==='assign'&&command.value==='auto'?'awaiting-orchestration':direct?'direct-queued':'queued';
+  let accepted:BridgeResult['state']=fallback;
+  try{const own=actions.status(saved.id);if(own&&own.state!=='unknown')accepted=actionState(own.state)}catch{/* exact queue acknowledgement remains authoritative */}
+  return result(accepted,command.action==='assign'?'assignment-request':'comment-request');
  }catch{return result('rejected','request-rejected')}
 }
 export function applyOnce(config:ApplyConfig,now=Date.now()):{processed:number;skipped:number;rejected:number}{
  const uid=process.getuid?.();
  directory(config.spoolDir,config.spoolOwnerUid);directory(config.resultDir,uid);
  if(process.platform!=='win32'&&uid===config.spoolOwnerUid)throw Error('worker-identities-must-be-separated');
- const counts={processed:0,skipped:0,rejected:0};
+ const counts={processed:0,skipped:0,rejected:0},commands:VerifiedCommand[]=[];
  for(const id of listIds(config.spoolDir)){
   try{
    const e=verifyEnvelope(parseJson(secureRead(path.join(config.spoolDir,id+'.json'),MAX_COMMAND_BYTES*2,config.spoolOwnerUid),MAX_COMMAND_BYTES*2),id);
    if(!config.actorIds.includes(e.actorId))throw Error('invalid-actor');
+   commands.push(e);
+  }catch{counts.rejected++}
+ }
+ // Issue sequence, not random UUID lexical order, preserves the owner's earlier
+ // feedback before a later Auto request even when both arrive in one poll.
+ commands.sort((a,b)=>a.issueNumber-b.issueNumber||a.issueId-b.issueId);
+ let lastRequestTime=0;
+ for(const e of commands){
+  try{
+   const id=e.command.id;
    const target=path.join(config.resultDir,id+'.json');
    if(fs.existsSync(target)){
     verifyResult(parseJson(secureRead(target,MAX_RESULT_BYTES,uid),MAX_RESULT_BYTES),e);counts.skipped++;continue;
    }
-   const response=verifyResult(applyCommand(e,config,now),e);
+   const requestTime=Math.max(Date.now(),lastRequestTime+1);lastRequestTime=requestTime;
+   const response=verifyResult(applyCommand(e,config,now,requestTime),e);
    if(immutableWrite(config.resultDir,id+'.json',response))counts.processed++;else counts.skipped++;
   }catch{counts.rejected++}
  }

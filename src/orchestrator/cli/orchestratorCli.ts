@@ -6,10 +6,18 @@ import { planHeadlessBoards } from '../scheduler/headlessBoardPlan';
 import { startFactoryDashboard } from '../dashboard/factoryDashboard';
 import { syncPortfolio } from '../dashboard/portfolioSync';
 import { processPublishQueue } from '../dashboard/ticketPublisher';
+import {processDirectTicketActions} from '../dashboard/directTicketActions';
+import {readDirectTicketLane,DirectTicketLaneConfig} from '../dashboard/directTicketLane';
 import { processTicketReviewQueue, runFreeTicketReviewer } from '../review/ticketReviewWorker';
 import { processAutoQueue } from '../dashboard/autoRouter';
 import { processJobIntake } from '../dashboard/jobIntake';
+import { processScopePlanQueue } from '../review/scopePlannerWorker';
 import { applySingleFilePatch, processCodeCandidateQueue, runFreeCodeGenerator } from '../review/codeCandidateWorker';
+import { processCodeDraftQueue } from '../review/codeDraftPublisher';
+import { processCodeTestQueue } from '../review/codeCiVerifier';
+import { processCodeMergeQueue } from '../review/codeAutoMerge';
+import { processReviewEvidenceQueue } from '../review/reviewEvidenceWorker';
+import { processReviewQuestions } from '../review/reviewQuestionPublisher';
 import { runDevinPilot } from './devinPilot';
 
 export interface CliResult {
@@ -88,6 +96,35 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
         return { exitCode: 0, output: 'Synced ' + count + ' registered project boards (read-only).' };
       }
 
+      case 'collect-review-evidence': {
+        if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: collect-review-evidence --config <private file>');
+        const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
+        return {exitCode:0,output:'Processed '+await processReviewEvidenceQueue(config)+' private review evidence tickets'};
+      }
+      case 'publish-review-questions': {
+        if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: publish-review-questions --config <private file>');
+        const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
+        return {exitCode:0,output:JSON.stringify(await processReviewQuestions(config))};
+      }
+
+      case 'merge-code-prs': {
+        if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: merge-code-prs --config <private file>');
+        const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
+        return {exitCode:0,output:'Processed '+await processCodeMergeQueue(config)+' exact code merge candidates'};
+      }
+
+      case 'verify-code-tests': {
+        if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: verify-code-tests --config <private file>');
+        const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
+        return {exitCode:0,output:'Processed '+await processCodeTestQueue(config)+' exact code CI verification receipts'};
+      }
+
+      case 'publish-code-drafts': {
+        if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: publish-code-drafts --config <private file>');
+        const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
+        return {exitCode:0,output:'Processed '+await processCodeDraftQueue(config)+' exact reviewed code draft publications'};
+      }
+
       case 'code-candidates': {
         if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: code-candidates --config <private file>');
         const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
@@ -103,6 +140,12 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
         const reviewed=await runFreeTicketReviewer(config.runner,'Independent synthetic source review. No tools or tests. Verify only the exact proposed add.py patch against acceptance add(2, 3) == 5. Return JSON {"approved":true or false,"criteria":[{"criterion":"arithmetic implementation","passed":true or false}],"blockingFindings":[]}. '+JSON.stringify({before:original,after:patch.after,diff:patch.diff}));
         const ok=reviewed.sessionId!==generated.sessionId&&reviewed.startedAt>=generated.finishedAt&&reviewed.approved&&reviewed.criteria.every(c=>c.passed)&&!reviewed.blockingFindings.length;
         return {exitCode:ok?0:1,output:JSON.stringify({patchVerified:true,independentReview:ok,implementationSessionId:generated.sessionId,reviewSessionId:reviewed.sessionId,testsRun:false})};
+      }
+
+      case 'plan-scopes': {
+        if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: plan-scopes --config <private file>');
+        const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
+        return {exitCode:0,output:JSON.stringify(await processScopePlanQueue(config))};
       }
 
       case 'intake-jobs': {
@@ -132,6 +175,11 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
         const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
         return {exitCode:0,output:'Processed '+await processPublishQueue(config)+' explicitly queued ticket publications'};
       }
+      case 'commit-ticket-actions': {
+        if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: commit-ticket-actions --config <private file>');
+        const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
+        return {exitCode:0,output:JSON.stringify(await processDirectTicketActions(config))};
+      }
       case 'dashboard': {
         const boards: string[] = [];
         let port = 8765;
@@ -139,9 +187,14 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
         let capacityFile: string | undefined;
         let jobDirectory: string | undefined;
         let codeResults: string | undefined;
+        let codePublications: string | undefined;
+        let codeTests: string | undefined;
+        let scopePlans: string | undefined;
         let publishQueue: string | undefined;
         let publishResults: string | undefined;
+        let directTicketLane:DirectTicketLaneConfig|undefined;
         let controlFile: string | undefined;
+        let reviewEvidenceFile: string | undefined;
         let machineControlFile: string | undefined;
         let noLocalBoards = false;
         for (let i = 1; i < args.length; i++) {
@@ -153,14 +206,18 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
             snapshotFile = args[++i];
             if (!snapshotFile || snapshotFile.startsWith('--')) throw new Error('Missing private snapshot path');
             snapshotFile = path.resolve(workspaceRoot, snapshotFile);
+          } else if(args[i]==='--direct-ticket-lane'){
+            const value=args[++i];if(!value||value.startsWith('--'))throw new Error('Missing private direct ticket lane config');directTicketLane=readDirectTicketLane(path.resolve(workspaceRoot,value));
           } else if (args[i] === '--publish-queue' || args[i] === '--publish-results') {
             const flag=args[i], value=args[++i];
             if(!value||value.startsWith('--'))throw new Error('Missing publication directory');
             if(flag==='--publish-queue')publishQueue=path.resolve(workspaceRoot,value);else publishResults=path.resolve(workspaceRoot,value);
-          } else if (args[i] === '--jobs' || args[i] === '--code-results') {
+          } else if (args[i] === '--jobs' || args[i] === '--code-results' || args[i] === '--code-publications' || args[i] === '--code-tests' || args[i] === '--scope-plans') {
             const flag=args[i],value=args[++i];
             if(!value||value.startsWith('--'))throw new Error('Missing execution metadata directory');
-            if(flag==='--jobs')jobDirectory=path.resolve(workspaceRoot,value);else codeResults=path.resolve(workspaceRoot,value);
+            if(flag==='--jobs')jobDirectory=path.resolve(workspaceRoot,value);else if(flag==='--code-results')codeResults=path.resolve(workspaceRoot,value);else if(flag==='--code-publications')codePublications=path.resolve(workspaceRoot,value);else if(flag==='--code-tests')codeTests=path.resolve(workspaceRoot,value);else scopePlans=path.resolve(workspaceRoot,value);
+          } else if (args[i] === '--review-evidence') {
+            const value=args[++i];if(!value||value.startsWith('--')) throw new Error('Missing private review evidence config');reviewEvidenceFile=path.resolve(workspaceRoot,value);
           } else if (args[i] === '--capacity-snapshot') {
             capacityFile = args[++i];
             if (!capacityFile || capacityFile.startsWith('--')) throw new Error('Missing private capacity snapshot path');
@@ -181,7 +238,10 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
           } else throw new Error('Unknown dashboard option: ' + args[i]);
         }
         if(codeResults&&(!jobDirectory||codeResults===jobDirectory))throw new Error('--code-results requires a separate --jobs directory');
-        const server = await startFactoryDashboard({ workspaceRoot, boardPaths: noLocalBoards ? [] : boards.length ? boards : undefined, snapshotFile, capacityFile, jobDirectory, codeResults, controlFile, machineControlFile, publishQueue, publishResults, port });
+        if(codePublications&&(!jobDirectory||!codeResults||codePublications===jobDirectory||codePublications===codeResults))throw new Error('--code-publications requires distinct --jobs and --code-results directories');
+        if(codeTests&&(!jobDirectory||!codeResults||!codePublications||new Set([jobDirectory,codeResults,codePublications,codeTests]).size!==4))throw new Error('--code-tests requires distinct --jobs, --code-results and --code-publications directories');
+        if(scopePlans&&[jobDirectory,codeResults,codePublications,codeTests,publishQueue,publishResults].includes(scopePlans))throw new Error('--scope-plans requires a separate directory');
+        const server = await startFactoryDashboard({ workspaceRoot, boardPaths: noLocalBoards ? [] : boards.length ? boards : undefined, snapshotFile, capacityFile, jobDirectory, codeResults, codePublications, codeTests, scopePlans, controlFile, reviewEvidenceFile, machineControlFile, publishQueue, publishResults, directTicketLane,port });
         return { exitCode: 0, output: 'Factory dashboard listening locally on http://127.0.0.1:' + server.port };
       }
 
@@ -259,13 +319,8 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
           `  status [--json]          Display daemon status, queue state, and active leases`,
           `  pilot-devin --model <id> [--executable <path>]  Supervised synthetic test, verified Free model only`,
           `  sync-snapshot --config <file> --output <file>  Sync approved GitHub board metadata (read-only)`,
-          `  dashboard [--port <port>] [--board <path>] [--snapshot <file>] [--jobs <directory>] [--code-results <directory>] [--no-local-boards]  Start read-only local web dashboard`,
-          `  route-auto --config <file>  Process scoped owner assignment requests (no session launch)`,
-          `  publish-tickets --config <file>  Create explicitly queued Markdown-only PRs`,
-          `  review-ticket-prs --config <file>  Optional independent exact ticket-only review`,
-          `  intake-jobs --config <file>  Queue immutable eligible execution metadata (no model call)`,
-          `  code-candidates --config <file>  Opt-in read-only one-file candidate preparation; no PR or code execution`,
-          `  pilot-code-candidate --config <file>  Optional live synthetic Free-entitlement model pilot`,
+          `  dashboard [--port <port>] [--board <path>] [--snapshot <file>] [--jobs <directory>] [--code-results <directory>] [--code-publications <directory>] [--code-tests <directory>] [--scope-plans <directory>] [--no-local-boards]  Start read-only local web dashboard`,
+          `  plan-scopes --config <file>  Read-only independent scope suggestions (no assignment or execution)`,
           `  plan [--board <path>] [--json]  Read ready/blocked tickets (repeat --board; no dispatch)`,
           `  run [--board <path>]     Trigger scheduler loop for ready tasks`,
           `  pause                    Pause queue dispatch`,

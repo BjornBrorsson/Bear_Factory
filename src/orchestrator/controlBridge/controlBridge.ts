@@ -63,7 +63,7 @@ export function verifyEnvelope(v:unknown,id:string):VerifiedCommand{
  if(o.version!==1||!isPositiveInt(o.issueNumber)||!isPositiveInt(o.issueId)||!isPositiveInt(o.actorId)||typeof o.commandDigest!=='string'||!/^[a-f0-9]{64}$/.test(o.commandDigest))throw Error('invalid-envelope');
  return {...o,command:validateCommand(o.command,id,Date.now(),false)} as VerifiedCommand;
 }
-const STATES=['accepted','awaiting-orchestration','queued','published','failed','pending','routed','selected','needs-decision','waiting','blocked','merged','review-approved','not-found','expired','rejected','ok'] as const;
+const STATES=['accepted','awaiting-orchestration','queued','published','failed','pending','routed','selected','needs-decision','waiting','blocked','merged','review-approved','direct-queued','waiting-for-predecessor','committed','reconciled','not-found','expired','rejected','ok'] as const;
 const CODES=['status','action-status','find-ticket','ambiguous-ticket','assignment-request','comment-request','expired','scope-denied','stale-ticket','completed-ticket','publisher-unavailable','not-found','request-rejected'] as const;
 export interface BridgeTicketMetadata {repository:string;ticketId:string;column:string|null;assignee:string|null;detailKey:string|null;blobSha:string|null;writeEnabled:boolean;triage:'agent-ready'|'split'|'human-gate'|null;}
 export interface BridgeResult {version:1;id:string;commandDigest:string;action:BridgeAction;state:typeof STATES[number];code:typeof CODES[number];processedAt:string;boards?:number;ready?:number;blocked?:number;agent?:string|null;ticket?:BridgeTicketMetadata;}

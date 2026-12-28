@@ -529,7 +529,7 @@ async function runM4Tests() {
     extraFile=true;assert((await reviewTicketPublication(reviewParams)).state==='blocked'&&reviewCalls===2&&ticketMerges===1,'Unexpected code file is blocked before model call');extraFile=false;
     alteredContent=true;assert((await reviewTicketPublication(reviewParams)).state==='blocked'&&reviewCalls===2,'Exact content mismatch blocked before model call');alteredContent=false;
     publicRepository=true;assert((await reviewTicketPublication(reviewParams)).state==='blocked'&&reviewCalls===2,'Public metadata auto-merge refused');
-    const secretJob={...ticketJob,markdown:ticketJob.markdown+'\n-----BEGIN PRIVATE KEY-----\n'};const secretChange=await expectedTicketChange(secretJob,ticketProject,baseSha,async()=>{throw new Error('No read')});
+    const secretJob={...ticketJob,markdown:ticketJob.markdown+'\n-----BEGIN '+'PRIVATE KEY-----\n'};const secretChange=await expectedTicketChange(secretJob,ticketProject,baseSha,async()=>{throw new Error('No read')});
     publicRepository=false;const secretRequest=async(r:string,m:'GET'|'PUT',u:string,b?:any)=>{if(u.startsWith('/contents/')&&u.endsWith(head))return {encoding:'base64',sha:crypto.createHash('sha1').update('blob '+Buffer.byteLength(secretChange.markdown)+'\0').update(secretChange.markdown).digest('hex'),content:Buffer.from(secretChange.markdown).toString('base64')};return ticketRequest(r,m,u,b)};
     assert((await reviewTicketPublication({...reviewParams,job:secretJob,request:secretRequest})).state==='blocked'&&reviewCalls===2,'Suspected credential never sent to independent model');
     await processClient.pause();

@@ -205,6 +205,15 @@ async function run() {
     ['autoRouterTests.ts', 'autoRouterTests.js', false],
     ['jobIntakeTests.ts', 'jobIntakeTests.js', false],
     ['codeCandidateTests.ts', 'codeCandidateTests.js', false],
+    ['directTicketActionsTests.ts', 'directTicketActionsTests.js', false],
+    ['codeDraftPublisherTests.ts', 'codeDraftPublisherTests.js', false],
+    ['codeCiVerifierTests.ts', 'codeCiVerifierTests.js', false],
+    ['codeAutoMergeTests.ts', 'codeAutoMergeTests.js', false],
+    ['reviewEvidenceBackendTests.ts', 'reviewEvidenceBackendTests.js', false],
+    ['reviewEvidenceCollectorTests.ts', 'reviewEvidenceCollectorTests.js', false],
+    ['scopeInventoryTests.ts', 'scopeInventoryTests.js', false],
+    ['scopePlannerTests.ts', 'scopePlannerTests.js', false],
+    ['scopeProposalValidatorTests.ts', 'scopeProposalValidatorTests.js', false],
     ['unifiedDiffValidatorTests.ts', 'unifiedDiffValidatorTests.js', false],
     ['boardManagerTests.ts', 'boardManagerTests.js', true],
     ['catalogTests.ts', 'catalogTests.js', false],
@@ -230,7 +239,11 @@ async function run() {
     ['src/orchestrator/controlBridge/controlBridgeFetchCli.ts', 'controlBridgeFetchCli.js'],
     ['src/orchestrator/controlBridge/controlBridgeApplyCli.ts', 'controlBridgeApplyCli.js'],
     ['src/orchestrator/controlBridge/controlBridgeTests.ts', 'controlBridgeTests.js'],
-    ['src/orchestrator/dashboard/jobVisibilityTests.ts', 'jobVisibilityTests.js']
+    ['src/orchestrator/dashboard/jobVisibilityTests.ts', 'jobVisibilityTests.js'],
+    ['src/orchestrator/controlBridge/directBridgeRegressionTests.ts', 'directBridgeRegressionTests.js'],
+    ['src/orchestrator/dashboard/reviewEvidenceUiTests.ts', 'reviewEvidenceUiTests.js'],
+    ['src/orchestrator/dashboard/scopePlanVisibilityTests.ts', 'scopePlanVisibilityTests.js'],
+    ['src/orchestrator/dashboard/ticketActionHistoryUiTests.ts', 'ticketActionHistoryUiTests.js']
   ]) {
     await esbuild.build({entryPoints:['./'+entry],bundle:true,outfile:'./dist/'+out,external:['vscode'],format:'cjs',platform:'node',target:'node20',sourcemap:true,minify:false});
   }

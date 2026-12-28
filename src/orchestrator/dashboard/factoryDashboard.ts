@@ -8,8 +8,11 @@ import { ManualCapacityStore } from './manualCapacity';
 import { TicketPublishQueue } from './ticketPublisher';
 import { readTicketDetail } from './ticketDetails';
 import { TicketActionStore, assignableAgents } from './ticketActions';
+import {DirectTicketLaneConfig,directLaneMatches,assertSeparateDirectLane} from './directTicketLane';
 import { readTicketTriage, TicketTriage } from './ticketTriage';
 import { readExecutionJobs } from './jobVisibility';
+import { readReviewEvidenceConfig, readReviewEvidence, readReviewAttachment, requestReviewQuestion } from './reviewEvidenceStore';
+import { readScopePlans } from './scopePlanVisibility';
 import { FactoryAccessVerifier, FactoryDraftStore, readControlConfig, readMachineControlConfig, readControlJson, KeyFetcher } from './factoryControl';
 
 export interface FactoryDashboardOptions {
@@ -19,9 +22,14 @@ export interface FactoryDashboardOptions {
   capacityFile?: string;
   jobDirectory?: string;
   codeResults?: string;
+  codePublications?: string;
+  codeTests?: string;
+  scopePlans?: string;
   publishQueue?: string;
   publishResults?: string;
+  directTicketLane?: DirectTicketLaneConfig;
   controlFile?: string;
+  reviewEvidenceFile?: string;
   machineControlFile?: string;
   /** Optional test-only key source; CLI cannot configure it. */
   keyFetcher?: KeyFetcher;
@@ -33,18 +41,20 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
   const client = new DaemonClient(options.workspaceRoot);
   const machine=!!options.machineControlFile;
   const control = options.machineControlFile?readMachineControlConfig(options.machineControlFile):options.controlFile ? readControlConfig(options.controlFile) : undefined;
+  assertSeparateDirectLane(options.directTicketLane,[control?.inboxRoot,options.publishQueue,options.publishResults,options.jobDirectory,options.codeResults,options.codePublications,options.codeTests,options.scopePlans]);
   const verifier = control ? new FactoryAccessVerifier(control,options.keyFetcher) : undefined;
   const drafts = control ? new FactoryDraftStore(control.inboxRoot) : undefined;
   const manualCapacity = control ? new ManualCapacityStore(control.inboxRoot) : undefined;
   const publisher=control&&options.publishQueue&&options.publishResults?new TicketPublishQueue(options.publishQueue,options.publishResults):undefined;
-  const actions=control?new TicketActionStore(control.inboxRoot,publisher):undefined;
+  const actions=control?new TicketActionStore(control.inboxRoot,publisher,options.directTicketLane):undefined;
+  const reviewEvidence=!machine&&options.reviewEvidenceFile?readReviewEvidenceConfig(options.reviewEvidenceFile):undefined;
   const canWrite = (board: PortfolioSnapshotBoard | undefined): boolean => board?.mode === 'tickets' && board.writeEnabled === true;
   const ticketBoard = (key: string) => options.snapshotFile ? readPortfolioSnapshot(options.snapshotFile).find(b=>b.tickets?.some(t=>t.detailKey===key)) : undefined;
   const server = http.createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
+    res.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'");
     // Prevent DNS rebinding and cross-origin browser reads with an explicit local Host check.
     if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/i.test(req.headers.host || '') ||
         (req.headers['sec-fetch-site'] === 'cross-site' && (req.url || '').startsWith('/api/'))) {
@@ -73,6 +83,27 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
       if(req.method!=='GET')return send('Method not allowed','text/plain',405);
       try{return send(JSON.stringify({actions:actions.all()}),'application/json')}catch{return send('Actions unavailable','text/plain',500)}
     }
+    if(/^\/api\/tickets\/[a-f0-9]{64}\/(?:review-evidence|review-question|review-attachments\/[a-f0-9]{64})$/.test(pathname)){
+      if(machine||!options.snapshotFile||!verifier||!control||!reviewEvidence)return send('Review evidence not configured','text/plain',404);
+      if(!await verifier.authorized(req.headers['cf-access-jwt-assertion']))return send('Authentication required','text/plain',401);
+      const key=pathname.split('/')[3];
+      try{
+        const data=readTicketDetail(options.snapshotFile,key),board=ticketBoard(key);
+        if(board?.mode!=='tickets'||board.repoStatus?.private!==true)return send('Private ticket required','text/plain',403);
+        if(pathname.endsWith('/review-question')){
+          if(req.method!=='POST')return send('Method not allowed','text/plain',405);
+          if(req.headers.origin!==control.origin||!String(req.headers['content-type']||'').startsWith('application/json'))return send('Origin or content type refused','text/plain',403);
+          return send(JSON.stringify(requestReviewQuestion(reviewEvidence,data.detail,data.ticket,data.board,canWrite(board),await readControlJson(req))),'application/json',202);
+        }
+        if(req.method!=='GET')return send('Method not allowed','text/plain',405);
+        if(pathname.endsWith('/review-evidence'))return send(JSON.stringify(readReviewEvidence(reviewEvidence,data.detail,data.ticket,canWrite(board))),'application/json');
+        const id=pathname.split('/')[5],attachment=readReviewAttachment(reviewEvidence,data.detail,id);
+        if(!attachment)return send('Review attachment not found','text/plain',404);
+        res.writeHead(200,{'Content-Type':attachment.mimeType,'Content-Length':attachment.bytes.length,'Content-Disposition':'inline'});
+        res.end(attachment.bytes);return;
+      }catch{return send('Review evidence unavailable or ticket changed; refresh','text/plain',400);}
+    }
+
     if (/^\/api\/tickets\/[a-f0-9]{64}\/(?:comment|assign)$/.test(pathname)){
       if(!options.snapshotFile||!verifier||!control||!actions)return send('Ticket control not configured','text/plain',404);
       if(!await verifier.authorized(req.headers['cf-access-jwt-assertion']))return send('Authentication required','text/plain',401);
@@ -85,7 +116,7 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
       if(!options.snapshotFile||!verifier)return send('Ticket detail not configured','text/plain',404);
       if(!await verifier.authorized(req.headers['cf-access-jwt-assertion']))return send('Authentication required','text/plain',401);
       if(req.method!=='GET')return send('Method not allowed','text/plain',405);
-      try{const key=pathname.split('/')[3];const data=readTicketDetail(options.snapshotFile,key);const writeEnabled=canWrite(ticketBoard(key));return send(JSON.stringify({...data,actions:actions?.forTicket(data.detail.repository,data.detail.ticketPath)||[],assignableAgents:writeEnabled?assignableAgents:[],writeEnabled,publishEnabled:!!publisher&&writeEnabled}),'application/json');}
+      try{const key=pathname.split('/')[3];const data=readTicketDetail(options.snapshotFile,key);const board=ticketBoard(key);const writeEnabled=canWrite(board);const directEnabled=writeEnabled&&board?.repoStatus?.private===true&&directLaneMatches(options.directTicketLane,{project:data.board,repository:data.detail.repository});return send(JSON.stringify({...data,actions:actions?.forTicket(data.detail.repository,data.detail.ticketPath)||[],assignableAgents:writeEnabled?assignableAgents:[],writeEnabled,directEnabled,publishEnabled:(!!publisher||directEnabled)&&writeEnabled}),'application/json');}
       catch{return send('Ticket detail no longer available; refresh','text/plain',404);}
     }
     if (pathname === '/api/capacity/manual') {
@@ -158,11 +189,16 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
     if (options.capacityFile) { try { capacity = readProviderCapacity(options.capacityFile); if (manualCapacity) capacity = manualCapacity.merge(capacity); sessions = readProviderSessions(options.capacityFile); } catch { warnings.push('Provider capacity snapshot unavailable.'); } }
     let jobActions:ReturnType<TicketActionStore['all']>=[];
     if(options.jobDirectory&&actions){try{jobActions=actions.all()}catch{/* Execution state stays readable without action labels. */}}
-    const executionJobs=readExecutionJobs(options.jobDirectory,options.codeResults,boards,jobActions);
+    const executionJobs=readExecutionJobs(options.jobDirectory,options.codeResults,boards,jobActions,options.codePublications,options.codeTests);
     if(executionJobs.configured&&!executionJobs.available)warnings.push('Execution job intake metadata unavailable.');
     if(executionJobs.runnerResultsConfigured&&!executionJobs.runnerResultsAvailable)warnings.push('Runner result metadata unavailable.');
+    if(executionJobs.publicationReceiptsConfigured&&!executionJobs.publicationReceiptsAvailable)warnings.push('Draft publication receipt metadata unavailable.');
+    if(executionJobs.testReceiptsConfigured&&!executionJobs.testReceiptsAvailable)warnings.push('CI test receipt metadata unavailable.');
     if(executionJobs.partial||executionJobs.invalidRecords)warnings.push('Execution job metadata is partial; unsafe or invalid records were omitted.');
-    send(JSON.stringify({ capacity, sessions, triage, executionJobs, generatedAt: Date.now(), mode: control ? 'supervised-drafts' : 'read-only', controlEnabled: !!control, daemon, boards, warning: warnings.join(' ') || undefined }), 'application/json');
+    const scopePlans=readScopePlans(options.scopePlans,boards,[options.jobDirectory,options.codeResults,options.codePublications,options.codeTests,options.publishQueue,options.publishResults].filter((d):d is string=>!!d));
+    if(scopePlans.configured&&!scopePlans.available)warnings.push('Scope suggestion metadata unavailable.');
+    if(scopePlans.partial||scopePlans.invalidRecords)warnings.push('Scope suggestion metadata is partial; unsafe or invalid records were omitted.');
+    send(JSON.stringify({ capacity, sessions, triage, executionJobs, scopePlans, generatedAt: Date.now(), mode: control ? 'supervised-drafts' : 'read-only', controlEnabled: !!control, daemon, boards, warning: warnings.join(' ') || undefined }), 'application/json');
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);

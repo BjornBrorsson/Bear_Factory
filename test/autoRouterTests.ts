@@ -78,4 +78,24 @@ const batch=Array.from({length:10},(_,i)=>make('BATCH-'+i));
 snapshot(boardFor(batch));for(const row of batch){writeTicketDetail(config.snapshotFile,row.detail);request(row);}
 const bounded=processAutoQueue(config);assert.equal(bounded.considered,8);assert.equal(bounded.selected,8);assert.equal(processAutoQueue(config).selected,2);
 assert.equal(processAutoQueue(config).considered,0);
+// Direct lane: comment then Auto preserves immutable original action, defers
+// until exact protected comment receipt and synced blob, queues direct only.
+const directRow=make('DIRECT-1');const directLane={queue:path.join(root,'direct-queue'),results:path.join(root,'direct-results'),projects:[{name:boardName,repository:repo}]};
+for(const dir of [directLane.queue,directLane.results])fs.mkdirSync(dir,{recursive:true});
+const directConfig={...config,directLane};const directStore=new TicketActionStore(config.inboxRoot,new TicketPublishQueue(config.publishQueue,config.publishResults),directLane);
+snapshot(boardFor([directRow]));writeTicketDetail(config.snapshotFile,directRow.detail);
+const comment=directStore.request('comment',boardName,directRow.ticket.title,directRow.detail,{requestId:randomUUID(),value:'Use the existing test fixture.'});
+// Force unambiguous original ordering independent of clock resolution.
+const commentAt='2020-01-01T10:00:00Z';const commentFile=path.join(config.inboxRoot,'ticket-action-'+comment.id+'.json');const directCommentJob=path.join(directLane.queue,'publish-'+comment.id+'.json');
+fs.writeFileSync(commentFile,JSON.stringify({...comment,requestedAt:commentAt}));fs.writeFileSync(directCommentJob,JSON.stringify({...JSON.parse(fs.readFileSync(directCommentJob,'utf8')),requestedAt:commentAt}));
+directStore.request('assign',boardName,directRow.ticket.title,directRow.detail,{requestId:directRow.action.id,value:'auto'});
+assert.equal(fs.existsSync(path.join(config.publishQueue,'publish-'+comment.id+'.json')),false);assert.equal(directStore.all().find(a=>a.id===comment.id)?.state,'direct-queued');
+assert.equal(processAutoQueue(directConfig).deferred,1);assert.equal(directStore.all().find(a=>a.id===directRow.action.id)?.state,'waiting-for-predecessor');assert.equal(directStore.status(directRow.action.id)?.predecessorId,comment.id);
+const updatedMarkdown=directRow.detail.markdown.trimEnd()+'\n\n## Factory comment ('+commentAt+')\n\n'+comment.value+'\n';const newBlob=createHash('sha1').update('blob '+Buffer.byteLength(updatedMarkdown)+'\0').update(updatedMarkdown).digest('hex');
+fs.writeFileSync(path.join(directLane.results,'direct-result-'+comment.id+'.json'),JSON.stringify({id:comment.id,state:'committed',repository:repo,ticketPath:comment.ticketPath,requestedBlobSha:comment.blobSha,beforeBlobSha:comment.blobSha,afterBlobSha:newBlob,baseSha:'b'.repeat(40),commitSha:'c'.repeat(40),checkedAt:now}));
+assert.equal(processAutoQueue(directConfig).deferred,1,'wait until synced comment');assert.equal(directStore.status(directRow.action.id)?.state,'waiting-for-predecessor');assert.ok(directStore.status(directRow.action.id)?.waitingReason?.includes('committed'));
+const updated={...directRow,detail:{...directRow.detail,markdown:updatedMarkdown,blobSha:newBlob},ticket:{...directRow.ticket,blobSha:newBlob}};
+snapshot(boardFor([updated]));writeTicketDetail(config.snapshotFile,updated.detail);
+const directReport=processAutoQueue(directConfig);assert.equal(directReport.selected,1);assert.equal(directReport.errors,0);assert.equal(directStore.all().find(a=>a.id===comment.id)?.state,'committed');assert.equal(directStore.all().find(a=>a.id===directRow.action.id)?.state,'direct-queued');const directAssignment=JSON.parse(fs.readFileSync(path.join(directLane.queue,'publish-'+directRow.action.id+'.json'),'utf8'));assert.equal(directAssignment.mutation.blobSha,directRow.detail.blobSha);assert.equal(fs.existsSync(path.join(config.publishQueue,'publish-'+directRow.action.id+'.json')),false);
+assert.equal(processAutoQueue(directConfig).considered,0);
 console.log('Auto router: selection, negative gates, bounded local processing, exact retry, no dispatch, and idempotence passed. Fixture: '+root);

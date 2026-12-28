@@ -77,7 +77,7 @@ export async function fetchOnce(config:FetchConfig,api:BridgeGitHub,now=Date.now
  if(!exhausted)throw Error('command-intake-window-limit');
  const ids=new Map<string,number>();
  for(const issue of issues){const id=issue.title.slice('Factory command '.length);ids.set(id,(ids.get(id)||0)+1)}
- for(const listed of issues){
+ for(const listed of issues.slice().sort((a,b)=>Number(a.number)-Number(b.number))){
   try{
    const expectedId=listed.title.slice('Factory command '.length);
    if(ids.get(expectedId)!==1||!isId(expectedId)||!isPositiveInt(listed.number))throw Error('duplicate-or-invalid-command');
