@@ -1,0 +1,8 @@
+{
+  "issuer":"https://example.cloudflareaccess.com",
+  "audience":"REPLACE_WITH_OWNER_AUDIENCE",
+  "ownerEmail":"owner@example.invalid",
+  "origin":"https://factory.example.invalid",
+  "minIssuedAt":0,
+  "inboxRoot":"/path/to/private/inbox"
+}

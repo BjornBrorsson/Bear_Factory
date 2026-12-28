@@ -1,0 +1,228 @@
+{
+  "name": "bear-factory",
+  "displayName": "Bear Factory (Agentic Kanban integration)",
+  "description": "Headless software factory control panel and Markdown-native Agentic Kanban integration.",
+  "version": "1.7.0",
+  "publisher": "bear-factory",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Project Management",
+    "Other"
+  ],
+  "keywords": [
+    "kanban",
+    "markdown",
+    "ai agents",
+    "productivity",
+    "tickets",
+    "project management"
+  ],
+  "main": "./dist/extension.js",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/BjornBrorsson/Bear_Factory"
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run build",
+    "build": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "compile": "tsc -p ./ --noEmit",
+    "test": "node esbuild.js && node dist/m0Tests.js && node dist/m1Tests.js && node dist/m2Tests.js && node dist/m3Tests.js && node dist/m4Tests.js && node dist/m5Tests.js && node dist/failureMatrixTests.js && node dist/fleetTests.js && node dist/catalogTests.js && node dist/messageBoardTests.js && node dist/boardManagerTests.js && node dist/subtaskRouterTests.js && node dist/selfHostPilot.js && node dist/autoRouterTests.js",
+    "models": "node esbuild.js && node dist/models-cli.js all",
+    "models:list": "node esbuild.js && node dist/models-cli.js list",
+    "models:curate": "node dist/models-cli.js curate",
+    "models:bench": "node dist/models-cli.js bench",
+    "models:apply": "node dist/models-cli.js apply",
+    "models:show": "node dist/models-cli.js show",
+    "benchmark": "node esbuild.js && node dist/benchmarks.js",
+    "package": "npm run build && node ./node_modules/@vscode/vsce/vsce package --allow-missing-repository --no-dependencies"
+  },
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "agentic-kanban-container",
+          "title": "Agentic Kanban",
+          "icon": "media/kanban-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "agentic-kanban-container": [
+        {
+          "id": "agenticKanban.boardsView",
+          "name": "Boards & Workspaces",
+          "type": "tree"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "agenticKanban.openBoard",
+        "title": "Open Board",
+        "category": "Agentic Kanban",
+        "icon": "$(layout-kanban)"
+      },
+      {
+        "command": "agenticKanban.openOverview",
+        "title": "Open Multi-Board Overview",
+        "category": "Agentic Kanban",
+        "icon": "$(dashboard)"
+      },
+      {
+        "command": "agenticKanban.openProviders",
+        "title": "Configure Agent Providers",
+        "category": "Agentic Kanban",
+        "icon": "$(organization)"
+      },
+      {
+        "command": "agenticKanban.trustWorkspace",
+        "title": "Trust This Workspace for Agents",
+        "category": "Agentic Kanban",
+        "icon": "$(shield)"
+      },
+      {
+        "command": "agenticKanban.importModels",
+        "title": "Import Model List from Clipboard",
+        "category": "Agentic Kanban",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "agenticKanban.openMessageBoard",
+        "title": "Open Message Board",
+        "category": "Agentic Kanban",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "agenticKanban.openOrchestrator",
+        "title": "Open Orchestrator",
+        "category": "Agentic Kanban",
+        "icon": "$(server-process)"
+      },
+      {
+        "command": "agenticKanban.refreshBoards",
+        "title": "Refresh Boards",
+        "category": "Agentic Kanban",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "agenticKanban.createTicket",
+        "title": "Create New Ticket",
+        "category": "Agentic Kanban",
+        "icon": "$(add)"
+      },
+      {
+        "command": "agenticKanban.openConfig",
+        "title": "Open Board Configuration",
+        "category": "Agentic Kanban",
+        "icon": "$(gear)"
+      },
+      {
+        "command": "agenticKanban.generateAgentRules",
+        "title": "Generate Agent Rules (AGENTS.md)",
+        "category": "Agentic Kanban",
+        "icon": "$(book)"
+      },
+      {
+        "command": "agenticKanban.initTemplates",
+        "title": "Initialize Default Templates (.templates/)",
+        "category": "Agentic Kanban",
+        "icon": "$(file-code)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "agenticKanban.openOverview",
+          "when": "view == agenticKanban.boardsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "agenticKanban.openOrchestrator",
+          "when": "view == agenticKanban.boardsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "agenticKanban.openProviders",
+          "when": "view == agenticKanban.boardsView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "agenticKanban.refreshBoards",
+          "when": "view == agenticKanban.boardsView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "agenticKanban.createTicket",
+          "when": "view == agenticKanban.boardsView",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "agenticKanban.openBoard",
+          "when": "view == agenticKanban.boardsView && viewItem == board",
+          "group": "inline@1"
+        },
+        {
+          "command": "agenticKanban.openConfig",
+          "when": "view == agenticKanban.boardsView && viewItem == board",
+          "group": "inline@2"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Agentic Kanban",
+      "properties": {
+        "agenticKanban.boardPatterns": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "**/Tickets",
+            "**/tickets",
+            "**/.kanban"
+          ],
+          "description": "Glob patterns used to find Kanban board root directories in the workspace."
+        },
+        "agenticKanban.ignoredFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "Whatwhy.md",
+            "whatwhy.md",
+            "README.md",
+            "readme.md",
+            "00_Plan.md",
+            "plan-file_whatwhy.md",
+            "config.md",
+            "config.yaml",
+            "config.json"
+          ],
+          "description": "Filenames ignored as ticket cards (e.g., guidance and configuration files)."
+        },
+        "agenticKanban.autoUpdateStatusField": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically update the markdown table Status field or frontmatter status when a card is moved between columns."
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.80.0",
+    "@vscode/vsce": "^3.9.2",
+    "esbuild": "^0.20.0",
+    "typescript": "^5.3.3"
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "schemaVersion":1,
+  "enabled":false,
+  "projects":[{"name":"Example app","repository":"example-org/example-app","credentialFile":"/path/to/private/app-review.token","ticketRoot":"Tickets","writeEnabled":false}],
+  "queue":"/path/to/private/publish-queue",
+  "results":"/path/to/private/publish-results",
+  "reviewResults":"/path/to/private/review-results",
+  "runner":{"user":"factory-example-reviewer","home":"/var/lib/factory-example-reviewer","executable":"/var/lib/factory-example-reviewer/.local/bin/devin","model":"swe-2-1-medium","inputDirectory":"/var/lib/factory-review-input"}
+}

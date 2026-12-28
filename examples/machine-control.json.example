@@ -1,0 +1,8 @@
+{
+  "issuer":"https://example.cloudflareaccess.com",
+  "audience":"REPLACE_WITH_SEPARATE_MACHINE_AUDIENCE",
+  "serviceClientId":"replace-with-client-id.access",
+  "origin":"https://machine.example.invalid",
+  "minIssuedAt":0,
+  "inboxRoot":"/path/to/private/inbox"
+}

@@ -1,0 +1,5 @@
+{
+  "schemaVersion": 1,
+  "providers": [{"name":"Example service","status":"unavailable","source":"Awaiting authorized quota integration","checkedAt":null,"windows":[{"name":"Weekly quota","unit":"percent","used":null,"available":null,"total":null,"resetsAt":null}]}],
+  "sessions": []
+}

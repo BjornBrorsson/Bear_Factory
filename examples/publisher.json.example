@@ -1,0 +1,6 @@
+{
+  "schemaVersion":1,
+  "projects":[{"name":"Example app","repository":"example-org/example-app","credentialFile":"/path/to/private/app-publish.token","ticketRoot":"Tickets","writeEnabled":false}],
+  "queue":"/path/to/private/publish-queue",
+  "results":"/path/to/private/publish-results"
+}

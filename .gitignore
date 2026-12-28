@@ -1,0 +1,26 @@
+# Local build/cache/runtime outputs
+node_modules/
+dist/
+out/
+scratch/
+.agentic-kanban/
+*.vsix
+*.log
+.vscode/
+.vscode-test/
+
+# Keep all populated configuration, credential files and private snapshots outside this repository.
+private/
+secrets/
+.env
+.env.*
+*.token
+*.key
+*.pem
+*.private.json
+*portfolio-snapshot.json
+ticket-details/
+ticket-triage.json
+publish-queue/
+publish-results/
+review-results/

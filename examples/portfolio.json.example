@@ -1,0 +1,7 @@
+{
+  "schemaVersion": 1,
+  "projects": [
+    {"name":"Example app","repository":"example-org/example-app","credentialFile":"/path/to/private/app-read.token","ticketRoot":"Tickets","boardMode":"tickets","writeEnabled":false},
+    {"name":"Example library","repository":"example-org/example-library","credentialFile":"/path/to/private/library-read.token","boardMode":"repository","writeEnabled":false}
+  ]
+}
