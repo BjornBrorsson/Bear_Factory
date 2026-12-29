@@ -28,7 +28,7 @@ export interface QuotaWindow {
   durationMins: number; usedPercent: number; resetsAtMs: number;
 }
 export interface CodexQuota {
-  checkedAtMs: number; limitId: string;
+  checkedAtMs: number; limitId: string; plan: PersonalPlan;
   fiveHour: QuotaWindow; weekly: QuotaWindow;
 }
 export interface ThreadMetadata {
@@ -36,7 +36,10 @@ export interface ThreadMetadata {
 }
 export interface QuotaAllocation {
   /** Trusted coordinator evidence, not inferred from ticket text or available credits. */
-  reservationId: string;
+  reservation: {
+    id: string; accountEmail: string; plan: PersonalPlan; cwd: string;
+    model: string; limitId: string; expiresAtMs: number; atomicLeaseVerified: true;
+  };
   ownerAuthorized: true;
   isolatedRunnerVerified: true;
   extraSpendDisabledVerified: true;
@@ -47,6 +50,9 @@ export interface QuotaAllocation {
   limitId: string;
   fiveHour: WindowAllocation;
   weekly: WindowAllocation;
+}
+export interface QuotaBinding {
+  expectedEmail: string; expectedPlan: PersonalPlan; cwd: string;
 }
 export interface WindowAllocation {
   /** Already-held reservations OTHER than this one, in percentage points. */
@@ -96,23 +102,38 @@ function validatedWindow(raw: unknown, checkedAtMs: number): QuotaWindow {
 }
 
 /** Unknown, absent, ambiguous and stale windows are denied, not interpreted as zero. */
-export function parseCodexQuota(raw: unknown, limitId: string, checkedAtMs: number): CodexQuota {
+export function parseCodexQuota(raw: unknown, limitId: string, checkedAtMs: number, expectedPlan: PersonalPlan): CodexQuota {
   requireId(limitId);
   finite(checkedAtMs, 1, Number.MAX_SAFE_INTEGER);
+  if (expectedPlan !== 'plus' && expectedPlan !== 'pro') throw new Error('Invalid expected personal plan');
   const r = obj(raw);
   // When the multi-bucket view exists it is authoritative, never guess from another bucket.
   const bucket = r.rateLimitsByLimitId === undefined || r.rateLimitsByLimitId === null
     ? obj(r.rateLimits) : obj(obj(r.rateLimitsByLimitId)[limitId]);
+  if (bucket.planType !== undefined && bucket.planType !== expectedPlan)
+    throw new Error('Quota reported plan does not match bound personal plan');
+  if (r.rateLimits !== undefined && r.rateLimits !== null) {
+    const legacy = obj(r.rateLimits);
+    if (legacy.planType !== undefined && legacy.planType !== expectedPlan)
+      throw new Error('Quota legacy reported plan does not match bound personal plan');
+  }
   if (bucket.limitId !== limitId || (bucket.rateLimitReachedType !== null && bucket.rateLimitReachedType !== undefined))
     throw new Error('Requested Codex quota unavailable or rate-limit reached');
   const windows = [validatedWindow(bucket.primary, checkedAtMs), validatedWindow(bucket.secondary, checkedAtMs)];
   const fiveHour = windows.find(w => w.durationMins === 300);
   const weekly = windows.find(w => w.durationMins === 10080);
   if (!fiveHour || !weekly) throw new Error('Expected five-hour and weekly quota unavailable');
-  return { checkedAtMs, limitId, fiveHour, weekly };
+  return { checkedAtMs, limitId, plan: expectedPlan, fiveHour, weekly };
 }
 
-function checkWindow(window: QuotaWindow, allocation: WindowAllocation): void {
+function checkWindow(window: QuotaWindow, allocation: WindowAllocation,
+  durationMins: number, checkedAtMs: number, nowMs: number): void {
+  if (window.durationMins !== durationMins) throw new Error('Unexpected quota duration');
+  finite(window.usedPercent, 0, 100);
+  finite(window.resetsAtMs, 1, Number.MAX_SAFE_INTEGER);
+  if (!Number.isSafeInteger(window.resetsAtMs) || window.resetsAtMs <= nowMs ||
+     window.resetsAtMs > checkedAtMs + durationMins * 60_000 + 60_000)
+    throw new Error('Unknown or invalid quota reset');
   const reserved = finite(allocation.otherReservedPercent, 0, 100);
   const requested = finite(allocation.requestedPercent, 0.000001, 100);
   const margin = finite(allocation.safetyMarginPercent, 0.01, 100);
@@ -120,17 +141,29 @@ function checkWindow(window: QuotaWindow, allocation: WindowAllocation): void {
   if (window.usedPercent + reserved + requested + margin > ceiling) throw new Error('Included usage reservation exceeds window ceiling');
 }
 /** An admission bound only, not a provider-enforced maximum for an in-flight turn. */
-export function checkQuotaAllocation(quota: CodexQuota, allocation: QuotaAllocation, nowMs: number): void {
-  requireId(allocation.reservationId);
+export function checkQuotaAllocation(quota: CodexQuota, allocation: QuotaAllocation, nowMs: number, binding: QuotaBinding): void {
+  finite(nowMs, 1, Number.MAX_SAFE_INTEGER);
+  finite(quota.checkedAtMs, 1, Number.MAX_SAFE_INTEGER);
   requireId(allocation.model);
+  requireId(allocation.limitId);
+  const reservation = allocation.reservation;
+  requireId(reservation.id);
+  if (typeof binding.expectedEmail !== 'string' || !binding.expectedEmail.trim() ||
+      (binding.expectedPlan !== 'plus' && binding.expectedPlan !== 'pro') ||
+      reservation.accountEmail !== binding.expectedEmail ||
+      reservation.plan !== binding.expectedPlan || quota.plan !== binding.expectedPlan || reservation.cwd !== safeRoot(binding.cwd) ||
+      reservation.model !== allocation.model || reservation.limitId !== allocation.limitId ||
+      reservation.atomicLeaseVerified !== true || !Number.isFinite(reservation.expiresAtMs) ||
+      reservation.expiresAtMs <= nowMs)
+    throw new Error('Reservation is not bound to exact account, plan, workspace, model and current lease');
   if (allocation.ownerAuthorized !== true || allocation.isolatedRunnerVerified !== true ||
       allocation.extraSpendDisabledVerified !== true || allocation.standardIncludedModelVerified !== true ||
       quota.limitId !== allocation.limitId) throw new Error('Missing subscription-only dispatch authorization');
   if (nowMs < quota.checkedAtMs || nowMs - quota.checkedAtMs > 60_000 ||
       nowMs >= quota.fiveHour.resetsAtMs || nowMs >= quota.weekly.resetsAtMs)
     throw new Error('Quota snapshot stale or reset; re-read');
-  checkWindow(quota.fiveHour, allocation.fiveHour);
-  checkWindow(quota.weekly, allocation.weekly);
+  checkWindow(quota.fiveHour, allocation.fiveHour, 300, quota.checkedAtMs, nowMs);
+  checkWindow(quota.weekly, allocation.weekly, 10080, quota.checkedAtMs, nowMs);
 }
 function metadata(raw: unknown, expectedCwd: string): ThreadMetadata {
   const t = obj(raw);
@@ -196,7 +229,7 @@ export class CodexAppServerProtocol {
     await this.verifyAccount();
     const started = this.now();
     const raw = await this.request('account/rateLimits/read', {});
-    const result = parseCodexQuota(raw, limitId, started);
+    const result = parseCodexQuota(raw, limitId, started, this.binding.expectedPlan);
     await this.verifyAccount();
     if (this.now() < started || this.now() - started > 60_000) throw new Error('Quota read timed out');
     return result;
@@ -208,7 +241,7 @@ export class CodexAppServerProtocol {
       throw new Error('Invalid pagination cursor');
     const r = obj(await this.request('thread/list', {
       cwd, limit: 50, archived: false, modelProviders: ['openai'],
-      sourceKinds: ['cli', 'vscode', 'exec', 'appServer'],
+      sourceKinds: ['cli', 'vscode', 'exec', 'appServer'], useStateDbOnly: true,
       ...(cursor === undefined ? {} : { cursor }),
     }));
     if (!Array.isArray(r.data) || r.data.length > 50 ||
@@ -249,14 +282,15 @@ export class CodexAppServerProtocol {
     if (!this.binding.ownedThreads?.some(t => t.threadId === scope.threadId && t.cwd === scope.cwd))
       throw new Error('Thread not explicitly adopted for Factory planning');
   }
-  private async admission(allocation: QuotaAllocation): Promise<void> {
+  private async admission(allocation: QuotaAllocation, cwd: string): Promise<void> {
     const quota = await this.readQuota(allocation.limitId);
-    checkQuotaAllocation(quota, allocation, this.now());
+    checkQuotaAllocation(quota, allocation, this.now(), { expectedEmail: this.binding.expectedEmail,
+      expectedPlan: this.binding.expectedPlan, cwd });
   }
   async planNewThread(cwd: string, allocation: QuotaAllocation): Promise<CodexPlan> {
     this.allowPlanning();
     this.scope(cwd);
-    await this.admission(allocation);
+    await this.admission(allocation, cwd);
     return plan('thread/start', { cwd, model: allocation.model, approvalPolicy: 'on-request',
       sandbox: 'workspace-write', serviceName: 'bear_factory' });
   }
@@ -272,7 +306,7 @@ export class CodexAppServerProtocol {
     this.owned(scope);
     const t = await this.readThread(scope);
     if (t.status !== 'idle') throw new Error('Thread must be idle before planning a new turn');
-    await this.admission(allocation);
+    await this.admission(allocation, t.cwd);
     return plan('turn/start', { threadId: t.id, cwd: t.cwd, input: input(text), model: allocation.model,
       approvalPolicy: 'on-request', sandboxPolicy: { type: 'workspaceWrite',
         writableRoots: [t.cwd], networkAccess: false }, serviceTierForTurn: 'default' });
@@ -284,7 +318,7 @@ export class CodexAppServerProtocol {
         allocation.activeTurnPolicy?.turnId !== turnId || allocation.activeTurnPolicy?.standardSandboxVerified !== true)
       throw new Error('Existing turn model, tier and sandbox policy not verified');
     await this.activeTurn(scope, turnId);
-    await this.admission(allocation);
+    await this.admission(allocation, scope.cwd);
     return plan('turn/steer', { threadId: scope.threadId, expectedTurnId: turnId, input: input(text) });
   }
   /** Stopping an exact active turn must remain possible when quota is exhausted. */

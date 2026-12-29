@@ -20,7 +20,8 @@ Reference: [official Codex app-server documentation](https://developers.openai.c
   is verified with token refresh disabled before and after reads.
 - The host supplies independently authorized, canonical local worktree paths.
   Inventory is limited to the exact cwd, OpenAI provider and supported user
-  session sources. Only ID, cwd and runtime status are returned; no title,
+  session sources. The list uses state-database-only mode, not JSONL scan/repair.
+  Only ID, cwd and runtime status are returned; no title,
   preview, history, raw errors or account identity is emitted. A thread must be
   explicitly adopted in a private exact thread/cwd binding before direct
   inspection or planning. Active mutations require the exact active turn ID.
@@ -28,7 +29,11 @@ Reference: [official Codex app-server documentation](https://developers.openai.c
   windows, percentages and non-expired reset timestamps supports admission.
   Both windows require positive requested quota and safety margin; the observed
   usage plus other reservations, requested amount and margin must be at most
-  the configured ceiling (never above 95%). The coordinator must supply
+  the configured ceiling (never above 95%). Both runtime windows and the current
+  clock are validated again; malformed/non-finite values cannot pass. A live
+  atomic lease must match the exact private account, plan, cwd, model, quota
+  bucket and expiry. A provider-reported conflicting plan is rejected.
+  The coordinator must supply
   trusted proof of owner authorization, isolated runner, included-standard
   model and disabled extra spend. A stale/unknown reading or unverified
   overage policy fails closed; the display-only capacity snapshot is not a

@@ -20,12 +20,15 @@ function bucket(id = 'codex', fiveHour = 35, weekly = 55) {
     secondary: { windowDurationMins: 10080, usedPercent: weekly, resetsAt: NOW / 1000 + 6000 },
   };
 }
+const QUOTA_BINDING = { expectedEmail:BINDING.expectedEmail, expectedPlan:BINDING.expectedPlan,cwd:ROOT };
 function limits() {
   return { rateLimits: bucket(), rateLimitsByLimitId: { codex: bucket() } };
 }
 function allocation(): QuotaAllocation {
   return {
-    reservationId: 'fixture-reservation',
+    reservation: { id: 'fixture-reservation', accountEmail: BINDING.expectedEmail,
+      plan: BINDING.expectedPlan, cwd: ROOT, model: 'fixture-model', limitId: 'codex',
+      expiresAtMs: NOW + 600_000, atomicLeaseVerified: true },
     ownerAuthorized: true, isolatedRunnerVerified: true, extraSpendDisabledVerified: true,
     standardIncludedModelVerified: true, model: 'fixture-model', limitId: 'codex',
     fiveHour: { otherReservedPercent: 5, requestedPercent: 10, safetyMarginPercent: 5, ceilingPercent: 90 },
@@ -131,29 +134,41 @@ async function run() {
       { rateLimits: expired },
       { rateLimits: { ...bucket(), rateLimitReachedType: 'weeklyLimit' } },
       { rateLimits: bucket('different') },
+      { rateLimits: { ...bucket(), planType:'business' } },
+      { rateLimits: bucket(), rateLimitsByLimitId:{codex:{...bucket(),planType:'pro'}} },
       { rateLimits: bucket(), rateLimitsByLimitId: { another: bucket('another') } },
       { rateLimits: { ...bucket(), primary: { ...bucket().primary, windowDurationMins: 60 } } },
-    ]) assert.throws(()=>parseCodexQuota(bad,'codex',NOW));
-    const q = parseCodexQuota({ rateLimits: bucket() }, 'codex', NOW);
+    ]) assert.throws(()=>parseCodexQuota(bad,'codex',NOW,'plus'));
+    const q = parseCodexQuota({ rateLimits: bucket() }, 'codex', NOW,'plus');
     assert.equal(q.weekly.durationMins, 10080);
   });
   await test('hard admission denies stale, reset, excessive reserved, unverified credit use', () => {
-    const q = parseCodexQuota(limits(),'codex',NOW);
-    checkQuotaAllocation(q,allocation(),NOW);
-    assert.throws(()=>checkQuotaAllocation(q,allocation(),NOW + 60_001), /stale/);
-    assert.throws(()=>checkQuotaAllocation(q,allocation(),NOW - 1), /stale/);
-    assert.throws(()=>checkQuotaAllocation(q,{ ...allocation(), extraSpendDisabledVerified: false } as unknown as QuotaAllocation,NOW), /authorization/);
-    assert.throws(()=>checkQuotaAllocation(q,{ ...allocation(), weekly: { ...allocation().weekly, otherReservedPercent: 40 } },NOW), /ceiling/);
-    assert.throws(()=>checkQuotaAllocation(q,{ ...allocation(), fiveHour: { ...allocation().fiveHour, ceilingPercent: 100 } },NOW), /quota/);
-    assert.throws(()=>checkQuotaAllocation(q,{ ...allocation(), fiveHour: { ...allocation().fiveHour, requestedPercent: 0 } },NOW), /quota/);
-    const exhausted = parseCodexQuota({ rateLimits: bucket('codex', 90, 90) }, 'codex',NOW);
-    assert.throws(()=>checkQuotaAllocation(exhausted,allocation(),NOW), /ceiling/);
+    const q = parseCodexQuota(limits(),'codex',NOW,'plus');
+    checkQuotaAllocation(q,allocation(),NOW,QUOTA_BINDING);
+    assert.throws(()=>checkQuotaAllocation(q,allocation(),NOW + 60_001,QUOTA_BINDING), /stale/);
+    assert.throws(()=>checkQuotaAllocation(q,allocation(),NOW - 1,QUOTA_BINDING), /stale/);
+    assert.throws(()=>checkQuotaAllocation(q,{ ...allocation(), extraSpendDisabledVerified: false } as unknown as QuotaAllocation,NOW,QUOTA_BINDING), /authorization/);
+    assert.throws(()=>checkQuotaAllocation(q,{ ...allocation(), weekly: { ...allocation().weekly, otherReservedPercent: 40 } },NOW,QUOTA_BINDING), /ceiling/);
+    assert.throws(()=>checkQuotaAllocation(q,{ ...allocation(), fiveHour: { ...allocation().fiveHour, ceilingPercent: 100 } },NOW,QUOTA_BINDING), /quota/);
+    assert.throws(()=>checkQuotaAllocation(q,{ ...allocation(), fiveHour: { ...allocation().fiveHour, requestedPercent: 0 } },NOW,QUOTA_BINDING), /quota/);
+    assert.throws(()=>checkQuotaAllocation(q,allocation(),NaN,QUOTA_BINDING), /quota/);
+    assert.throws(()=>checkQuotaAllocation({...q,plan:'pro'},allocation(),NOW,QUOTA_BINDING), /Reservation/);
+    assert.throws(()=>checkQuotaAllocation({...q,weekly:{...q.weekly,usedPercent:NaN}},allocation(),NOW,QUOTA_BINDING),/quota/);
+    assert.throws(()=>checkQuotaAllocation({...q,fiveHour:{...q.fiveHour,resetsAtMs:NaN}},allocation(),NOW,QUOTA_BINDING),/quota/);
+    assert.throws(()=>checkQuotaAllocation({...q,weekly:{...q.weekly,durationMins:300}},allocation(),NOW,QUOTA_BINDING),/duration/);
+    for(const patch of [{ accountEmail:'other@example.invalid' },{plan:'pro'},{cwd:'/other'},{model:'other'},{limitId:'other'},{expiresAtMs:NOW}]) {
+      const bad={...allocation(),reservation:{...allocation().reservation,...patch}} as QuotaAllocation;
+      assert.throws(()=>checkQuotaAllocation(q,bad,NOW,QUOTA_BINDING),/Reservation/);
+    }
+    const exhausted = parseCodexQuota({ rateLimits: bucket('codex', 90, 90) }, 'codex',NOW,'plus');
+    assert.throws(()=>checkQuotaAllocation(exhausted,allocation(),NOW,QUOTA_BINDING), /ceiling/);
   });
   await test('list/read exact scope, minimal metadata, broad or traversal rejected', async () => {
     const { fake, adapter } = fixture();
     const page = await adapter.listThreads(ROOT);
     assert.deepEqual(page, { threads: [{ id: SCOPE.threadId, cwd: ROOT, status: 'idle' }], nextCursor: null });
     assert.equal(fake.calls.find(c=>c.method==='thread/list')?.params.cwd, ROOT);
+    assert.equal(fake.calls.find(c=>c.method==='thread/list')?.params.useStateDbOnly,true);
     assert.deepEqual(await adapter.readThread(SCOPE), page.threads[0]);
     assert.equal(fake.calls.find(c=>c.method==='thread/read')?.params.includeTurns, false);
     const before = fake.calls.length;
