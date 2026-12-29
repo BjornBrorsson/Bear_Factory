@@ -37,7 +37,16 @@ it in an existing deployment. Tests use synthetic opaque identifiers only.
   means no hold. A candidate is held only inside the authority with exact
   canonical observation/estimate digests, work ID, model/account/bucket,
   caller-supplied exact plan digest, runtime and resets; replays return the
-  original informational state rather than a new hold. The future trusted plan
+  original informational state rather than a new hold. A separate trusted
+  collector verifier authenticates an observation before work
+  verification; valid latest quota is persisted even when the work estimate,
+  horizon, authorization, duplicate, no-work request or terminal coverage proof
+  is rejected. A trusted contradictory newer/equal observation fences older
+  claims until strictly newer valid data arrives. Claims bind the original
+  model-specific observation/estimate digests and the exact latest canonical
+  shared-bucket observation digest (only the model alias is normalized, because
+  the mapping explicitly proves a shared bucket). Earlier claims whose exact
+  shared snapshot is no longer current cannot proceed. The future trusted plan
   verifier must bind this digest to exact authorized objective, revision,
   isolated cwd, provider and operation. Unknown scopes, conflicting policies,
   stale/future evidence, regressions, unsupported resets and clock rollback
@@ -84,5 +93,12 @@ temporary owner-only directories. It covers shared-model child-process race,
 all-window atomic reservation and exact replays, integer rounding, stale and
 regressed observations, reset drift/rollover with unresolved holds, terminal and
 coverage proof stubs, expiry, corrupt/missing state, explicit initialization
-guard, configuration mismatch, clock rollback and crash-left lock across
-processes. It is not a real provider/no-overage or power-loss durability test.
+guard, configuration mismatch, clock rollback, orphan files and crash-left lock across
+processes. It includes a regression for the prior stale-claim defect: a trusted
+higher quota observation survives rejected longer-runtime near-reset work,
+invalid estimate, rejected work authorization or coverage, and no-work; the
+prior held work cannot claim after reopening. Forged observations do not poison
+valid holds and trusted reset contradictions fence until newer valid evidence.
+Snapshot format is version 2; no migration of the prior inactive synthetic
+format is supplied. This is not a real provider/no-overage or power-loss
+durability test.

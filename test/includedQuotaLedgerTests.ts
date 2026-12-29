@@ -19,6 +19,7 @@ const hash=(c:string)=>c.repeat(64);
 function config(root:string,overrides:Partial<QuotaLedgerConfig>={}):QuotaLedgerConfig{return {
  privateRoot:root,excludedRoots:[],authorityId:'synthetic-authority',clock:()=>time,
  policies:[policy,{...policy,scope:{...scope,modelId:'model-b'}}],
+ verifyObservation:()=>true,
  verifyRequest:()=>({ownerAuthorized:true,includedSubscriptionVerified:true,extraSpendDisabledVerified:true,noPaidFallbackVerified:true,scopedIsolatedRunnerVerified:true}),
  verifyTerminal:(_,e)=>e.terminalDigest===hash('c'),verifyCoverage:(_,e)=>e.correlationDigest===hash('d'),...overrides
 };}
@@ -127,7 +128,73 @@ async function run(){
   fs.writeFileSync(f,'{}');block(l,request('d'));fs.writeFileSync(f,original);
   fs.mkdirSync(path.join(root,'.ledger-lock'));block(l,request('e'));assert.ok(fs.existsSync(path.join(root,'.ledger-lock')));
   fs.rmdirSync(path.join(root,'.ledger-lock')); // fixture-only remediation
+  const orphan=path.join(root,'.tmp-synthetic-orphan');fs.writeFileSync(orphan,'uncertain',{mode:0o600});
+  block(l,request('orphan'));assert.ok(fs.existsSync(orphan));fs.unlinkSync(orphan);
   fs.unlinkSync(f);block(l,request('f'));assert.throws(()=>l.initialize()); // no recreation on missing ledger
+ });
+ // A fresh quota observation must persist even when its work estimate is rejected.
+ withRoot((root,l)=>{
+  const rid=hold(l,request('first'));time=NOW+100;
+  const rejected=request('too-long','model-b',time);
+  rejected.observation.windows[0].usedPercent=99;rejected.observation.windows[1].usedPercent=100;
+  rejected.estimate.maxRuntimeMs=60*MIN;
+  block(l,rejected);
+  const seen=inspect(root).seen[0];assert.equal(seen.observedAtMs,time);assert.equal(seen.windows[0].usedPercent,99);
+  const reopened=new IncludedQuotaLedger(config(root));
+  assert.equal(reopened.claim(rid,hash('a')).decision,'blocked');
+  assert.equal(inspect(root).entries.length,1);
+ });
+ withRoot((root,l)=>{
+  const rid=hold(l,request('first'));time=NOW+100;
+  const fresh=request('unauthorized-work','model-b',time);fresh.observation.windows[0].usedPercent=98;
+  block(new IncludedQuotaLedger(config(root,{verifyRequest:()=>undefined})),fresh);
+  assert.equal(inspect(root).seen[0].windows[0].usedPercent,98);
+  assert.equal(l.claim(rid,hash('a')).decision,'blocked');
+ });
+ withRoot((root,l)=>{
+  const rid=hold(l,request('first'));time=NOW+100;
+  const malformed=request('invalid-estimate','model-b',time);malformed.observation.windows[1].usedPercent=99;
+  malformed.estimate.windows=[];
+  block(l,malformed);assert.equal(inspect(root).seen[0].observedAtMs,time);
+  assert.equal(l.claim(rid,hash('a')).decision,'blocked');
+ });
+ withRoot((root,l)=>{
+  const first=request('first');const rid=hold(l,first);time=NOW+100;
+  const observation=request('bad-correlation','model-b',time).observation;observation.windows[1].usedPercent=99;
+  const coverage={terminal:{reservationId:rid,planDigest:hash('a'),terminalAtMs:time-1,terminalDigest:hash('c')},observation,correlationDigest:hash('e')};
+  assert.equal(l.reconcile(coverage).decision,'blocked');
+  assert.equal(inspect(root).seen[0].windows[1].usedPercent,99);
+  assert.equal(l.claim(rid,hash('a')).decision,'blocked');
+ });
+ withRoot((root,l)=>{
+  const rid=hold(l,request('first'));time=NOW+100;
+  const fresh=request('not-authenticated','model-b',time);fresh.observation.windows[0].usedPercent=99;
+  block(new IncludedQuotaLedger(config(root,{verifyObservation:()=>false})),fresh);
+  assert.equal(inspect(root).seen[0].observedAtMs,NOW);
+  assert.equal(l.claim(rid,hash('a')).state,'claimed'); // do not accept forged quota
+ });
+ withRoot((root,l)=>{
+  const rid=hold(l,request('first'));time=NOW+100;
+  const drift=request('trusted-drift','model-b',time);drift.observation.windows[0].resetAtMs+=MIN;
+  block(l,drift);assert.equal(inspect(root).seen[0].fenceAtMs,time);
+  assert.equal(l.claim(rid,hash('a')).decision,'blocked');
+  block(l,request('same-time-valid','model-b',time)); // requires strictly newer than fence
+  time+=100;
+  const later=request('later-valid','model-b',time);
+  block(l,later);assert.equal(inspect(root).seen[0].fenceAtMs,undefined);
+  assert.equal(l.claim(rid,hash('a')).decision,'blocked'); // old claim never re-enabled
+ });
+ withRoot((root,l)=>{
+  const rid=hold(l,request('first'));time=NOW+100;
+  const bad=request('new-observation-no-work','model-b',time);bad.workAvailable=false;bad.observation.windows[0].usedPercent=99;
+  assert.equal(l.reserve(bad).decision,'no-work');
+  assert.equal(l.claim(rid,hash('a')).decision,'blocked');
+ });
+ withRoot((root,l)=>{
+  const rid=hold(l,request('first'));time=NOW+100;
+  const equalTime=request('same-epoch','model-b',NOW);
+  equalTime.observation.source='official-api'; // exact source differs despite equal window values
+  block(l,equalTime);assert.equal(l.claim(rid,hash('a')).decision,'blocked');
  });
  withRoot((root,l)=>{
   const a=request('a');hold(l,a);time=NOW-1;block(l,request('b')); // clock rollback

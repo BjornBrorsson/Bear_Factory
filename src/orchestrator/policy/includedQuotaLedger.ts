@@ -13,12 +13,12 @@ type State='held'|'claimed'|'ambiguous'|'terminal'|'reconciled'|'cancelled';
 interface HeldWindow {id:string;resetAtMs:number;units:number;}
 interface Entry {
   id:string;scope:QuotaScope;workId:string;workClass:string;planDigest:string;
-  quotaDigest:string;estimateDigest:string;observedAtMs:number;createdAtMs:number;
+  quotaDigest:string;bucketEvidenceDigest:string;estimateDigest:string;observedAtMs:number;createdAtMs:number;
   expiresAtMs:number;runtimeMs:number;windows:HeldWindow[];state:State;
   claimAtMs?:number;terminalAtMs?:number;terminalDigest?:string;reconcileDigest?:string;
 }
-interface Seen {scopeKey:string;observedAtMs:number;windows:{id:string;resetAtMs:number;usedUnits:number;usedPercent:number}[];}
-interface Ledger {version:1;authorityDigest:string;sequence:number;lastClock:number;entries:Entry[];seen:Seen[];}
+interface Seen {scopeKey:string;observedAtMs:number;bucketEvidenceDigest:string;fenceAtMs?:number;windows:{id:string;resetAtMs:number;usedUnits:number;usedPercent:number}[];}
+interface Ledger {version:2;authorityDigest:string;sequence:number;lastClock:number;entries:Entry[];seen:Seen[];}
 export interface ReservationRequest {
   workAvailable:boolean;planDigest:string;observation:IncludedQuotaObservation;estimate:MeasuredWorkEstimate;
 }
@@ -34,6 +34,7 @@ export interface QuotaLedgerConfig {
   /** Trusted exact model→provider bucket policy; all shared model policies must match. */
   policies:readonly IncludedQuotaPolicy[];
   /** Synthetic/trusted inputs only: future actual provenance verification required. */
+  verifyObservation:(observation:Readonly<IncludedQuotaObservation>)=>boolean;
   verifyRequest:(request:Readonly<ReservationRequest>)=>Proof|undefined;
   verifyTerminal:(entry:Readonly<Entry>,evidence:Readonly<TerminalEvidence>)=>boolean;
   verifyCoverage:(entry:Readonly<Entry>,evidence:Readonly<CoverageEvidence>)=>boolean;
@@ -49,11 +50,16 @@ function check(x:unknown):asserts x {if(!x)throw Error('Invalid quota authority 
 const id=(x:unknown):x is string=>typeof x==='string'&&/^[A-Za-z0-9._:-]{1,160}$/.test(x);
 const digest=(x:unknown):x is string=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
 const instant=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x)&&x>0;
-const hash=(domain:string,value:unknown)=>createHash('sha256').update('bear-factory/quota-ledger/v1\0'+domain+'\0').update(JSON.stringify(value)).digest('hex');
+const hash=(domain:string,value:unknown)=>createHash('sha256').update('bear-factory/quota-ledger/v2\0'+domain+'\0').update(JSON.stringify(value)).digest('hex');
 const copy=<T>(value:T):T=>JSON.parse(JSON.stringify(value)) as T;
 const bucket=(s:QuotaScope)=>JSON.stringify([s.providerId,s.accountRef,s.bucketId]);
 const model=(s:QuotaScope)=>JSON.stringify([s.providerId,s.accountRef,s.bucketId,s.modelId]);
 const validScope=(s:QuotaScope)=>s&&[s.providerId,s.accountRef,s.bucketId,s.modelId].every(id);
+/** Canonical shared-window snapshot, independent only of the model alias within
+ * the explicitly mapped bucket. Original model-specific digest remains bound. */
+function bucketEvidence(o:IncludedQuotaObservation):string{
+ return hash('bucket-evidence',quotaObservationEvidenceDigest({...o,scope:{...o.scope,modelId:'bucket-observation'}}));
+}
 function units(n:number,upper=true):number {
   check(typeof n==='number'&&Number.isFinite(n)&&n>=0&&n<=100);
   return upper?Math.ceil(n*SCALE):Math.floor(n*SCALE);
@@ -83,6 +89,7 @@ export class IncludedQuotaLedger {
   private readonly policies:Map<string,IncludedQuotaPolicy>;
   private readonly excludedRoots:readonly string[];
   private readonly clock:()=>number;
+  private readonly verifyObservation:QuotaLedgerConfig['verifyObservation'];
   private readonly verifyRequest:QuotaLedgerConfig['verifyRequest'];
   private readonly verifyTerminal:QuotaLedgerConfig['verifyTerminal'];
   private readonly verifyCoverage:QuotaLedgerConfig['verifyCoverage'];
@@ -92,8 +99,8 @@ export class IncludedQuotaLedger {
     check(config&&id(config.authorityId)&&path.isAbsolute(config.privateRoot)&&path.resolve(config.privateRoot)===config.privateRoot&&config.privateRoot!=='/');
     check(Array.isArray(config.excludedRoots)&&config.excludedRoots.length<=100);
     this.root=config.privateRoot;this.excludedRoots=[...config.excludedRoots];
-    check(typeof config.verifyRequest==='function'&&typeof config.verifyTerminal==='function'&&typeof config.verifyCoverage==='function');
-    this.verifyRequest=config.verifyRequest;this.verifyTerminal=config.verifyTerminal;this.verifyCoverage=config.verifyCoverage;
+    check(typeof config.verifyObservation==='function'&&typeof config.verifyRequest==='function'&&typeof config.verifyTerminal==='function'&&typeof config.verifyCoverage==='function');
+    this.verifyObservation=config.verifyObservation;this.verifyRequest=config.verifyRequest;this.verifyTerminal=config.verifyTerminal;this.verifyCoverage=config.verifyCoverage;
     this.clock=config.clock??Date.now;
     check(Array.isArray(config.policies)&&config.policies.length>0&&config.policies.length<=100);
     this.policies=new Map();const shared=new Map<string,unknown>(),routes=new Set<string>();
@@ -155,14 +162,14 @@ export class IncludedQuotaLedger {
       const raw=JSON.parse(encoded) as {payload:Ledger;digest:string};
       check(JSON.stringify(raw)===encoded&&raw.digest===hash('snapshot',raw.payload));
       const l=raw.payload;
-      check(l.version===1&&l.authorityDigest===this.authorityDigest&&Number.isSafeInteger(l.sequence)&&l.sequence>=0&&
+      check(l.version===2&&l.authorityDigest===this.authorityDigest&&Number.isSafeInteger(l.sequence)&&l.sequence>=0&&
         instant(l.lastClock)&&Array.isArray(l.entries)&&l.entries.length<=MAX_RECORDS&&Array.isArray(l.seen)&&l.seen.length<=100);
       // The digest catches accidental corruption, not a malicious same-UID writer.
       // Independently validate the critical accounting fields on every read.
       const ids=new Set<string>(),works=new Set<string>(),seen=new Set<string>();
       for(const e of l.entries){
         check(id(e.id)&&id(e.workId)&&id(e.workClass)&&validScope(e.scope)&&this.policies.has(model(e.scope))&&
-          digest(e.planDigest)&&digest(e.quotaDigest)&&digest(e.estimateDigest)&&instant(e.createdAtMs)&&instant(e.observedAtMs)&&
+          digest(e.planDigest)&&digest(e.quotaDigest)&&digest(e.bucketEvidenceDigest)&&digest(e.estimateDigest)&&instant(e.createdAtMs)&&instant(e.observedAtMs)&&
           e.observedAtMs<=e.createdAtMs&&instant(e.expiresAtMs)&&instant(e.runtimeMs)&&e.expiresAtMs>=e.createdAtMs+e.runtimeMs&&
           ['held','claimed','ambiguous','terminal','reconciled','cancelled'].includes(e.state)&&!ids.has(e.id)&&!works.has(e.workId));
         ids.add(e.id);works.add(e.workId);
@@ -177,7 +184,8 @@ export class IncludedQuotaLedger {
       }
       for(const s of l.seen){
         const p=[...this.policies.values()].find(x=>bucket(x.scope)===s.scopeKey);
-        check(p&&!seen.has(s.scopeKey)&&instant(s.observedAtMs)&&s.observedAtMs<=l.lastClock&&Array.isArray(s.windows)&&
+        check(p&&!seen.has(s.scopeKey)&&instant(s.observedAtMs)&&s.observedAtMs<=l.lastClock&&digest(s.bucketEvidenceDigest)&&
+          (s.fenceAtMs===undefined||instant(s.fenceAtMs)&&s.fenceAtMs>=s.observedAtMs&&s.fenceAtMs<=l.lastClock)&&Array.isArray(s.windows)&&
           same(s.windows.map(w=>w.id),p.windows.map(w=>w.id))&&s.windows.every(w=>instant(w.resetAtMs)&&
           Number.isSafeInteger(w.usedUnits)&&w.usedUnits>=0&&w.usedUnits<=100*SCALE&&units(w.usedPercent)===w.usedUnits));seen.add(s.scopeKey);
       }
@@ -205,7 +213,7 @@ export class IncludedQuotaLedger {
   initialize():void{
     this.lock(()=>{
       this.checkEntriesOnDisk(true);this.createMarker();
-      this.write({version:1,authorityDigest:this.authorityDigest,sequence:0,lastClock:this.now(),entries:[],seen:[]},true);
+      this.write({version:2,authorityDigest:this.authorityDigest,sequence:0,lastClock:this.now(),entries:[],seen:[]},true);
     });
   }
   private mutate(fn:(l:Ledger,now:number)=>LedgerResult):LedgerResult {
@@ -220,7 +228,8 @@ export class IncludedQuotaLedger {
     quotaObservationEvidenceDigest(o);
     const windows=sorted(o.windows);check(same(windows.map(w=>w.id),p.windows.map(w=>w.id)));
     const b=bucket(o.scope),prior=l.seen.find(s=>s.scopeKey===b);
-    const seen:Seen={scopeKey:b,observedAtMs:o.observedAtMs,windows:windows.map((w,i)=>{
+    check(prior?.fenceAtMs===undefined||o.observedAtMs>prior.fenceAtMs);
+    const seen:Seen={scopeKey:b,observedAtMs:o.observedAtMs,bucketEvidenceDigest:bucketEvidence(o),windows:windows.map((w,i)=>{
       const wp=p.windows[i],reset=w.resetAtMs;
       check(w.durationMins===wp.durationMins&&instant(reset)&&reset>now&&reset<=o.observedAtMs+wp.durationMins*60_000);
       if(w.availablePercent!==undefined)check(Math.abs(w.usedPercent+w.availablePercent-100)<=0.01);
@@ -236,13 +245,33 @@ export class IncludedQuotaLedger {
     return seen;
   }
   private setSeen(l:Ledger,s:Seen){l.seen=l.seen.filter(x=>x.scopeKey!==s.scopeKey);l.seen.push(s);}
+  /** Commit authenticated quota independently of the attempted work. A rejected
+   * estimate/plan/terminal proof must never erase known newer capacity data. */
+  private ingestTrusted(l:Ledger,o:IncludedQuotaObservation,p:IncludedQuotaPolicy,now:number):Seen|undefined{
+    check(this.verifyObservation(copy(o))===true);
+    try{const s=this.observe(l,o,now,p);this.setSeen(l,s);return s;}
+    catch{
+      const prior=l.seen.find(s=>s.scopeKey===bucket(o.scope));
+      // Stale genuinely older inputs cannot overwrite the newest observation.
+      // A newer/equal trusted but contradictory/unknown observation fences old
+      // claims until a strictly newer valid snapshot can be committed.
+      if(prior&&(!instant(o.observedAtMs)||o.observedAtMs>=prior.observedAtMs)){
+        prior.fenceAtMs=Math.max(prior.fenceAtMs??0,prior.observedAtMs,
+          instant(o.observedAtMs)?Math.min(o.observedAtMs,now):now);
+      }
+      return undefined;
+    }
+  }
   reserve(raw:ReservationRequest):LedgerResult{
     return this.mutate((l,now)=>{
-      const request=copy(raw);check(typeof request.workAvailable==='boolean');
-      if(!request.workAvailable)return out('no-work','no-eligible-work');
-      const o=request.observation,e=request.estimate;
-      check(digest(request.planDigest)&&validScope(o.scope)&&model(o.scope)===model(e.scope)&&id(e.workId)&&id(e.boundedWorkClass));
+      const o=copy(raw.observation);check(validScope(o.scope));
       const p=this.policies.get(model(o.scope));check(p);
+      const seen=this.ingestTrusted(l,o,p,now);
+      try {
+      const request={...copy(raw),observation:o};check(typeof request.workAvailable==='boolean');
+      if(!request.workAvailable)return out('no-work','no-eligible-work');
+      const e=request.estimate;
+      check(digest(request.planDigest)&&model(o.scope)===model(e.scope)&&id(e.workId)&&id(e.boundedWorkClass));
       const proof=this.verifyRequest(copy(request));check(proof);
       const qDigest=quotaObservationEvidenceDigest(o),eDigest=measuredWorkEvidenceDigest(e);
       const prior=l.entries.find(x=>x.workId===e.workId);
@@ -250,8 +279,8 @@ export class IncludedQuotaLedger {
         check(prior.planDigest===request.planDigest&&prior.quotaDigest===qDigest&&prior.estimateDigest===eDigest&&model(prior.scope)===model(o.scope));
         return out('duplicate','existing-work-record',prior); // never another claim
       }
-      check(l.entries.length<MAX_RECORDS);
-      const seen=this.observe(l,o,now,p),est=sorted(e.windows);
+      check(seen&&l.entries.length<MAX_RECORDS);
+      const est=sorted(e.windows);
       check(same(est.map(w=>w.id),p.windows.map(w=>w.id)));
       const held=l.entries.filter(x=>bucket(x.scope)===bucket(o.scope)&&active(x));
       // Any still active hold from a different exact reset blocks the bucket.
@@ -267,15 +296,15 @@ export class IncludedQuotaLedger {
       const plan=planIncludedQuotaPacing({nowMs:now,workAvailable:true,workId:e.workId,boundedWorkClass:e.boundedWorkClass,
         policy:p,observation:o,estimate:e,reservation,proof});
       if(plan.reason==='invalid-or-unverified-evidence')throw Error('Invalid planning input');
-      this.setSeen(l,seen);
       // Independent integer ceiling check rounds costs UP and ceilings DOWN.
       if(windows.some((w,i)=>seen.windows[i].usedUnits+totals[i]+w.units+units(p.windows[i].uncertaintyMarginPercent)+
         units(p.windows[i].reviewReservePercent)>units(p.windows[i].hardCeilingPercent,false)))return out('blocked','integer-hard-ceiling');
       if(plan.decision!=='candidate')return out(plan.decision==='defer-for-pace'?'defer-for-pace':'blocked',plan.reason);
       const entry:Entry={id:reservation.reservationId,scope:copy(e.scope),workId:e.workId,workClass:e.boundedWorkClass,
-        planDigest:request.planDigest,quotaDigest:qDigest,estimateDigest:eDigest,observedAtMs:o.observedAtMs,
+        planDigest:request.planDigest,quotaDigest:qDigest,bucketEvidenceDigest:seen.bucketEvidenceDigest,estimateDigest:eDigest,observedAtMs:o.observedAtMs,
         createdAtMs:now,expiresAtMs:expiry,runtimeMs:e.maxRuntimeMs,windows,state:'held'};
       l.entries.push(entry);return out('held','durable-synthetic-hold',entry);
+      } catch {return out('blocked','work-evidence-or-planning-invalid');}
     });
   }
   /** Simulate the durable pre-send claim. No network, command or usable dispatch capability. */
@@ -285,7 +314,7 @@ export class IncludedQuotaLedger {
       if(e.state!=='held')return out('blocked','already-decided-no-retry',e);
       const s=l.seen.find(v=>v.scopeKey===bucket(e.scope));
       const p=this.policies.get(model(e.scope))!;
-      check(s&&s.observedAtMs===e.observedAtMs&&now-e.observedAtMs<=FRESH&&now+e.runtimeMs+p.resetGuardMs<=e.expiresAtMs&&
+      check(s&&s.fenceAtMs===undefined&&s.observedAtMs===e.observedAtMs&&s.bucketEvidenceDigest===e.bucketEvidenceDigest&&now-e.observedAtMs<=FRESH&&now+e.runtimeMs+p.resetGuardMs<=e.expiresAtMs&&
         e.windows.every(w=>now+e.runtimeMs+p.resetGuardMs<w.resetAtMs));
       e.state='claimed';e.claimAtMs=now;return out('updated','synthetic-claim-only',e);
     });
@@ -310,15 +339,19 @@ export class IncludedQuotaLedger {
   }
   reconcile(raw:CoverageEvidence):LedgerResult{
     return this.mutate((l,now)=>{
-      const c=copy(raw),t=c.terminal,e=l.entries.find(x=>x.id===t.reservationId);
+      const o=copy(raw.observation);check(validScope(o.scope));const op=this.policies.get(model(o.scope));check(op);
+      const s=this.ingestTrusted(l,o,op,now);
+      try {
+      const c={...copy(raw),observation:o},t=c.terminal,e=l.entries.find(x=>x.id===t.reservationId);
       check(e&&e.state==='terminal'&&e.planDigest===t.planDigest&&e.terminalAtMs===t.terminalAtMs&&
         e.terminalDigest===t.terminalDigest&&digest(c.correlationDigest)&&c.observation.observedAtMs>t.terminalAtMs&&
         this.verifyCoverage(copy(e),copy(c))===true);
-      const p=this.policies.get(model(e.scope))!,s=this.observe(l,c.observation,now,p);
+      check(s&&model(c.observation.scope)===model(e.scope));
       // Stage 1 has no cross-reset attribution authority.
       check(e.windows.every((w,i)=>w.resetAtMs===s.windows[i].resetAtMs));
-      this.setSeen(l,s);e.state='reconciled';e.reconcileDigest=hash('coverage',[c.correlationDigest,quotaObservationEvidenceDigest(c.observation),e.terminalDigest]);
+      e.state='reconciled';e.reconcileDigest=hash('coverage',[c.correlationDigest,quotaObservationEvidenceDigest(c.observation),e.terminalDigest]);
       return out('updated','synthetic-verified-coverage',e);
+      } catch {return out('blocked','terminal-coverage-unverified');}
     });
   }
 }
