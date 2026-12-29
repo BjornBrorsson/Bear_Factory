@@ -16,7 +16,7 @@ function nativePath(raw: unknown): string | undefined {
   const windows = process.platform === 'win32';
   // Reject drive-relative, root-relative, device and UNC paths. Automatic trust
   // is deliberately limited to local native directories, not network aliases.
-  if (windows ? !/^[A-Za-z]:[\\/]/.test(raw) : !path.isAbsolute(raw) || raw.includes('\\')) return undefined;
+  if (windows ? !/^[A-Za-z]:[\\/]/.test(raw) : !path.isAbsolute(raw) || raw.startsWith('//') || raw.includes('\\')) return undefined;
   const pieces = raw.split(windows ? /[\\/]/ : /\//);
   if (pieces.some(p => p === '.' || p === '..') || pieces.length > 128) return undefined;
   return path.resolve(raw);
@@ -27,9 +27,16 @@ function comparablePath(a: string, b: string): boolean {
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
+/** Pure predicate also exercised with synthetic unknown/reused identities. A
+ * zero birth time is unknown on some filesystems, not durable identity proof. */
+export function hasStableDirectoryIdentity(value: { dev: bigint; ino: bigint; birthtimeNs: bigint }): boolean {
+  return typeof value.dev === 'bigint' && typeof value.ino === 'bigint' && typeof value.birthtimeNs === 'bigint' &&
+    value.dev >= 0n && value.ino > 0n && value.birthtimeNs > 0n;
+}
+
 function identity(p: string): TrustedWorkspaceRoot | undefined {
   const stat = fs.lstatSync(p, { bigint: true });
-  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.ino <= 0n || stat.dev < 0n || stat.birthtimeNs < 0n) return undefined;
+  if (!stat.isDirectory() || stat.isSymbolicLink() || !hasStableDirectoryIdentity(stat)) return undefined;
   return { path: p, device: stat.dev.toString(), inode: stat.ino.toString(), birthtimeNs: stat.birthtimeNs.toString() };
 }
 
@@ -63,7 +70,8 @@ export function captureNativeDirectory(raw: unknown): TrustedWorkspaceRoot | und
 function validStored(value: unknown): value is TrustedWorkspaceRoot {
   if (!value || typeof value !== 'object') return false;
   const r = value as TrustedWorkspaceRoot;
-  return !!nativePath(r.path) && [r.device,r.inode,r.birthtimeNs].every(v => typeof v === 'string' && /^\d{1,40}$/.test(v));
+  return !!nativePath(r.path) && [r.device,r.inode,r.birthtimeNs].every(v => typeof v === 'string' && /^\d{1,40}$/.test(v)) &&
+    hasStableDirectoryIdentity({dev:BigInt(r.device),ino:BigInt(r.inode),birthtimeNs:BigInt(r.birthtimeNs)});
 }
 
 /** Stored legacy string roots intentionally do not grant trust. A directory

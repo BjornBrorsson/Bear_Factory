@@ -111,7 +111,9 @@ The VS Code terminal fleet records explicitly approved local directory identity
 (device, inode, birth time, canonical native path), not a portable name or
 provider execution credential. Old string-only trusted workspace settings need
 explicit retrust. Relative, missing, foreign, symlink/junction-root or escaped
-directories are not trusted. Case-distinct physical folders are separate; an
+directories are not trusted. A filesystem that does not expose a strictly positive
+birth time cannot provide this durable identity and is refused. POSIX double-slash
+UNC-looking paths are rejected before normalization. Case-distinct physical folders are separate; an
 existing native case alias is accepted only if its physical identity and path
 can be verified. For conservative local trust, UNC/device paths and unresolved
 aliases are not supported. Replacement of a folder under the same name does not

@@ -12,7 +12,7 @@ import { ProviderRegistry, createProvider, providerToAssignee, sanitizeProvider,
 import { SessionLauncher, SessionManager, Session, JsonFleetStore } from '../src/fleet/sessions';
 import { appendWorkLog, changedSince, formatWorkLogEntry, summarizeOutput } from '../src/fleet/outcome';
 import { countPermissionDenials } from '../src/fleet/limits';
-import { addCopilotTrustedFolder, removeCopilotTrustedFolder, copilotTrusts, isTrusted, captureNativeDirectory, sameNativePath } from '../src/fleet/trust';
+import { addCopilotTrustedFolder, removeCopilotTrustedFolder, copilotTrusts, isTrusted, captureNativeDirectory, sameNativePath, hasStableDirectoryIdentity } from '../src/fleet/trust';
 import { detectFatal, detectLimit, detectAttention, modelTier, requiredTier, pickFallback } from '../src/fleet/limits';
 import { modelFor, pickReviewer, planWork, priorityRank } from '../src/fleet/scheduler';
 
@@ -289,12 +289,18 @@ async function main() {
     if(distinctCase)fs.mkdirSync(caseAlias);
     const approved=captureNativeDirectory(workspace);
     check(!!approved,'captures an actual native workspace directory identity');
+    check(hasStableDirectoryIdentity({dev:1n,ino:2n,birthtimeNs:3n})&&
+      !hasStableDirectoryIdentity({dev:1n,ino:2n,birthtimeNs:0n})&&
+      !hasStableDirectoryIdentity({dev:1n,ino:2n,birthtimeNs:-1n})&&
+      !hasStableDirectoryIdentity({dev:1n,ino:0n,birthtimeNs:3n}),
+      'unknown or nonpositive physical birth time and inode cannot establish a trusted identity');
     if(!approved)throw Error('Native trust fixture could not be captured');
     check(isTrusted([approved],workspace)&&isTrusted([approved],child),'native approved root and actual physical child are trusted');
     check(!isTrusted([approved],sibling)&&!isTrusted([approved],other),'shared-prefix sibling and untrusted native directory are rejected');
     check(!isTrusted([approved],path.join(workspace,'missing'))&&!isTrusted([approved],'Workspace')&&
       !isTrusted([approved],workspace+path.sep+'..'+path.sep+'Other'),'missing, relative and raw traversal paths are rejected');
     check(!isTrusted([workspace],workspace),'legacy string-only root requires explicit retrust');
+    check(!isTrusted([{...approved,birthtimeNs:'0'}],workspace),'stored grant with unknown birth time cannot authorize an actual folder');
     if(distinctCase){
       check(!isTrusted([approved],caseAlias)&&!sameNativePath(workspace,caseAlias),'case-distinct physical folders never inherit trust');
     }else if(process.platform==='win32'){
@@ -312,6 +318,8 @@ async function main() {
     }else{
       check(!captureNativeDirectory('C:\\ExampleWorkspace')&&!isTrusted([approved],'C:\\ExampleWorkspace\\child'),
         'foreign Windows drive/backslash paths are rejected on POSIX');
+      check(!captureNativeDirectory('/'+workspace)&&!isTrusted([approved],'/'+workspace),
+        'POSIX double-slash UNC-looking path does not normalize into trusted local path');
     }
     const link=path.join(workspace,'outside-link'), rootLink=path.join(trustHome,'root-link');
     fs.symlinkSync(other,link,process.platform==='win32'?'junction':'dir');
