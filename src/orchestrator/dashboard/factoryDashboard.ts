@@ -1,4 +1,5 @@
 import * as http from 'http';
+import * as path from 'path';
 import { DaemonClient } from '../daemon/daemonClient';
 import { planHeadlessBoards, BoardPlan } from '../scheduler/headlessBoardPlan';
 import { dashboardHtml, dashboardCss, dashboardJs } from './dashboardAssets';
@@ -14,6 +15,7 @@ import { readExecutionJobs } from './jobVisibility';
 import { readReviewEvidenceConfig, readReviewEvidence, readReviewAttachment, requestReviewQuestion } from './reviewEvidenceStore';
 import { readScopePlans } from './scopePlanVisibility';
 import { readSessionObservations } from './sessionObservations';
+import {createSessionMessageHttp,isSessionMessagePath,SessionMessageHttpConfig} from './sessionMessageHttp';
 import { FactoryAccessVerifier, FactoryDraftStore, readControlConfig, readMachineControlConfig, readControlJson, KeyFetcher } from './factoryControl';
 
 export interface FactoryDashboardOptions {
@@ -23,6 +25,8 @@ export interface FactoryDashboardOptions {
   capacityFile?: string;
   sessionObservationFile?: string;
   sessionObservationPublisherUid?: number;
+  /** Deliberately unavailable to CLI; requires audited private integration. */
+  sessionMessageIntake?:SessionMessageHttpConfig;
   jobDirectory?: string;
   codeResults?: string;
   codePublications?: string;
@@ -46,11 +50,17 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
   const control = options.machineControlFile?readMachineControlConfig(options.machineControlFile):options.controlFile ? readControlConfig(options.controlFile) : undefined;
   assertSeparateDirectLane(options.directTicketLane,[control?.inboxRoot,options.publishQueue,options.publishResults,options.jobDirectory,options.codeResults,options.codePublications,options.codeTests,options.scopePlans]);
   const verifier = control ? new FactoryAccessVerifier(control,options.keyFetcher) : undefined;
+  const reviewEvidence=!machine&&options.reviewEvidenceFile?readReviewEvidenceConfig(options.reviewEvidenceFile):undefined;
+  const messageHttp=createSessionMessageHttp({config:options.sessionMessageIntake,machine,control,verifier,
+    observationFile:options.sessionObservationFile,observationUid:options.sessionObservationPublisherUid,
+    protectedRoots:[options.workspaceRoot,control?.inboxRoot,options.publishQueue,options.publishResults,options.jobDirectory,options.codeResults,
+      options.codePublications,options.codeTests,options.scopePlans,options.directTicketLane?.queue,options.directTicketLane?.results,
+      options.snapshotFile?path.dirname(options.snapshotFile):undefined,options.capacityFile?path.dirname(options.capacityFile):undefined,
+      reviewEvidence?.evidenceRoot,reviewEvidence?.questionsDirectory,reviewEvidence?.resultsDirectory,reviewEvidence?.discussionDirectory,...(options.boardPaths||[])]});
   const drafts = control ? new FactoryDraftStore(control.inboxRoot) : undefined;
   const manualCapacity = control ? new ManualCapacityStore(control.inboxRoot) : undefined;
   const publisher=control&&options.publishQueue&&options.publishResults?new TicketPublishQueue(options.publishQueue,options.publishResults):undefined;
   const actions=control?new TicketActionStore(control.inboxRoot,publisher,options.directTicketLane):undefined;
-  const reviewEvidence=!machine&&options.reviewEvidenceFile?readReviewEvidenceConfig(options.reviewEvidenceFile):undefined;
   const canWrite = (board: PortfolioSnapshotBoard | undefined): boolean => board?.mode === 'tickets' && board.writeEnabled === true;
   const ticketBoard = (key: string) => options.snapshotFile ? readPortfolioSnapshot(options.snapshotFile).find(b=>b.tickets?.some(t=>t.detailKey===key)) : undefined;
   const server = http.createServer(async (req, res) => {
@@ -65,6 +75,10 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
     }
     const pathname = (req.url || '/').split('?')[0];
     const send = (body: string, type: string, code = 200) => { res.writeHead(code, { 'Content-Type': type + '; charset=utf-8' }); res.end(body); };
+    if(isSessionMessagePath(req.url||'')){
+      if(!messageHttp)return send('Session messaging not configured','text/plain',404);
+      await messageHttp(req,send);return;
+    }
     if(machine){
       if(!pathname.startsWith('/api/'))return send('Machine API only','text/plain',404);
       if(req.headers.origin!==undefined)return send('Browser origin refused','text/plain',403);

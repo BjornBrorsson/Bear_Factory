@@ -3,7 +3,7 @@ import * as path from 'path';
 import {randomUUID} from 'crypto';
 import type {SessionObservationSnapshot} from '../dashboard/sessionObservations';
 import {MESSAGE_MAX_RECORD_BYTES,MessageEnvelope,MessageRequest,OwnerProvenance,RecordAuthenticator,ResolveRoute,VerifyOwner,
- freshRoute,makeEnvelope,parseMessageRequest,parseOwnerProvenance,parseSafeRoute,signEnvelope,verifyEnvelope,uuid} from './protocol';
+ freshRoute,makeEnvelope,parseMessageRequest,parseOwnerProvenance,parseSafeRoute,signEnvelope,verifyEnvelope,uuid,digest} from './protocol';
 import {BlockReason,DeliveryClaim,makeClaim,makeReceipt,TerminalReceipt,TerminalState,verifyClaim,verifyReceipt} from './receipt';
 
 const MAX_RECORDS=1000;
@@ -176,6 +176,13 @@ export class SessionMessageStore {
   * authenticate reads. It never echoes owner text, route/credential identifiers. */
  getStatus(id:string):MessageStatus|undefined{
   const e=this.readEnvelope(id);return e?this.status(e):undefined;
+ }
+ /** Owner-bound status access for a trusted authenticated browser broker.
+  * Different owner/authority and missing records are indistinguishable. */
+ getBrowserOwnerStatus(id:string,ownerRef:string):MessageStatus|undefined{
+  if(!digest(ownerRef))throw Error('Invalid owner reference');
+  const e=this.readEnvelope(id);
+  return e?.owner.authority==='owner-browser'&&e.owner.ownerRef===ownerRef?this.status(e):undefined;
  }
  /** Competing workers race on ONE exclusive decision file (either a claim or
   * a terminal pre-delivery refusal). Only a winning new claim returns the

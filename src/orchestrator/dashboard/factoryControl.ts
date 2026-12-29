@@ -68,27 +68,42 @@ export class FactoryAccessVerifier {
     if (!Array.isArray(keys) || !keys.length) throw new Error('Access keys unavailable');
     this.keys = keys; this.fetchedAt = Date.now();
   }
-  async authorized(assertion: unknown, now = Math.floor(Date.now()/1000)): Promise<boolean> {
+  private async verifiedClaims(assertion: unknown, now: number): Promise<Record<string,unknown>|null> {
     try {
-      if (typeof assertion !== 'string' || assertion.length > 20000) return false;
+      if (typeof assertion !== 'string' || assertion.length > 20000) return null;
       const parts = assertion.split('.');
-      if (parts.length !== 3) return false;
+      if (parts.length !== 3) return null;
       const [encodedHeader, encodedPayload, signature] = parts;
       const header = JSON.parse(Buffer.from(encodedHeader,'base64url').toString('utf8'));
       const claims = JSON.parse(Buffer.from(encodedPayload,'base64url').toString('utf8'));
-      if (header.alg !== 'RS256' || typeof header.kid !== 'string') return false;
+      if (header.alg !== 'RS256' || typeof header.kid !== 'string') return null;
       if (claims.iss !== this.config.issuer || !(claims.aud===this.config.audience||(Array.isArray(claims.aud)&&claims.aud.includes(this.config.audience))) ||
           (this.config.serviceClientId ? claims.common_name!==this.config.serviceClientId||claims.sub!==''||claims.type!=='app'||!!claims.email : typeof claims.email !== 'string' || claims.email.toLowerCase() !== this.config.ownerEmail.toLowerCase()) ||
           !Number.isSafeInteger(claims.exp) || claims.exp <= now ||
           !Number.isSafeInteger(claims.iat) || claims.iat < this.config.minIssuedAt || claims.iat > now + 30 ||
-          (claims.nbf !== undefined && (!Number.isSafeInteger(claims.nbf) || claims.nbf > now + 30))) return false;
+          (claims.nbf !== undefined && (!Number.isSafeInteger(claims.nbf) || claims.nbf > now + 30))) return null;
       if (!this.keys.length || Date.now()-this.fetchedAt > 5*60*1000 || !this.keys.some(k=>k.kid===header.kid)) await this.refresh();
       const jwk = this.keys.find(k=>k.kid===header.kid && k.kty==='RSA');
-      if (!jwk) return false;
+      if (!jwk) return null;
       const key = crypto.createPublicKey({key:jwk,format:'jwk'});
-      return crypto.verify('RSA-SHA256',Buffer.from(encodedHeader+'.'+encodedPayload),key,Buffer.from(signature,'base64url'));
-    } catch { return false; }
+      return crypto.verify('RSA-SHA256',Buffer.from(encodedHeader+'.'+encodedPayload),key,Buffer.from(signature,'base64url')) ? claims : null;
+    } catch { return null; }
   }
+  async authorized(assertion: unknown, now = Math.floor(Date.now()/1000)): Promise<boolean> {
+    return (await this.verifiedClaims(assertion,now))!==null;
+  }
+  /** Separate, real-clock owner-identifying proof for session-message intake.
+   * Never accepts the machine verifier or a service-token subject. */
+  async verifiedMessageOwner(assertion:unknown):Promise<{subject:string;expiresAt:number}|null>{
+    if(this.config.serviceClientId)return null;
+    const claims=await this.verifiedClaims(assertion,Math.floor(Date.now()/1000));
+    if(!claims||typeof claims.sub!=='string'||!claims.sub.trim()||claims.sub.length>256||
+       claims.common_name!==undefined&&claims.common_name!==''||typeof claims.exp!=='number'||claims.exp<=Math.floor(Date.now()/1000))return null;
+    const expiresAt=claims.exp*1000;
+    if(!Number.isSafeInteger(expiresAt)||expiresAt>253402300799999)return null;
+    return {subject:claims.sub,expiresAt};
+  }
+
 }
 
 export class FactoryDraftStore {
