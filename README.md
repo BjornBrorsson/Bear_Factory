@@ -4,6 +4,12 @@ An open-source software-factory control panel built on Markdown-native **Agentic
 
 This is an early source distribution, not a fully autonomous hosted service. It defaults to planning and read-only monitoring, does not include provider subscriptions or credentials, and never needs access to an unrelated project. You remain responsible for provider terms, authorization, security and spending limits.
 
+## Bring your own always-on personal assistant
+
+The Factory is the owner's persistent self-hosted coordinator, not a particular assistant or a desktop IDE. Your preferred always-on assistant may plan and prioritize across registered projects through an authenticated integration; the coordinator owns persistent queues, project state, policy, quotas and review gates, and dispatches only to independently configured runners when an execution lane is actually available and authorized. Switching the assistant need not lose that state. A client computer need not stay online merely to provide the control channel; runner availability is still required for actual local work.
+
+The optional [read-only REST API and MCP Streamable HTTP candidate](remote-api/README.md) provides a separate default-off machine-authenticated path for status, exact ticket metadata, capacity and opaque session observations. An assistant host must actually support its chosen authenticated transport; a specific product's native connector is not assumed. The existing private GitHub command mailbox remains a separate fallback with its narrow verified metadata operations. Neither transport provides unrestricted shell access, extra quota or automatic deployment. Real always-on execution, provider activation, private deployment and any later mutation surface remain explicit operator responsibilities.
+
 ## Install and try the safe local mode
 
 Prerequisites: Git, Node.js 20 or newer, and npm. For supported IDE integration, use a VS Code-compatible editor with version 1.80 or newer. The dashboard and CLI do not require an IDE.
