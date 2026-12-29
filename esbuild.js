@@ -243,6 +243,7 @@ async function run() {
     ['src/orchestrator/controlBridge/controlBridgeTests.ts', 'controlBridgeTests.js'],
     ['src/orchestrator/dashboard/jobVisibilityTests.ts', 'jobVisibilityTests.js'],
     ['test/sessionObservationTests.ts', 'sessionObservationTests.js'],
+    ['src/orchestrator/sessionObservations/mailboxBridgeTests.ts', 'observationMailboxTests.js'],
     ['src/orchestrator/sessionMessages/sessionMessageTests.ts', 'sessionMessageTests.js'],
     ['src/orchestrator/dashboard/sessionMessageHttpTests.ts', 'sessionMessageHttpTests.js'],
     ['src/orchestrator/artifacts/artifactRegistryTests.ts', 'artifactRegistryTests.js'],
