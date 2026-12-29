@@ -10,6 +10,8 @@ import { SessionMessageStore } from '../sessionMessages/store';
  * No concrete route/adapter is supplied by the open-source application. */
 export interface SessionMessageHttpConfig {
  enabled:true;
+ /** Separate private activation, only after the actual route/adapter is reviewed. */
+ ownerComposerEnabled?:true;
  privateRoot:string;
  excludedRoots:readonly string[];
  recordKey:Uint8Array;

@@ -50,7 +50,27 @@ function rawPost(url:string,headers:string[],chunks:string[],beforeFinal?:()=>Pr
 const rawHeaders=(assertion=token())=>['cf-access-jwt-assertion',assertion,'origin',origin,'content-type','application/json','sec-fetch-site','same-origin'];
 const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
 async function main(){
- await server({},async url=>assert.equal((await post(url)).status,404));
+ const observationRoute='/api/session-observations';
+ const getFlag=async(url:string,assertion=token())=>{
+  const r=await fetch(url+observationRoute,{headers:header(assertion)});
+  assert.equal(r.status,200);return (await r.json() as any).messageIntakeEnabled;
+ };
+ await server({},async url=>{
+  assert.equal((await post(url)).status,404);assert.equal(await getFlag(url),false);
+ });
+ await server({sessionMessageIntake:cfg},async url=>assert.equal(await getFlag(url),false));
+ const composerConfig:SessionMessageHttpConfig={...cfg,ownerComposerEnabled:true};
+ await server({sessionMessageIntake:composerConfig},async url=>{
+  assert.equal(await getFlag(url),true);
+  assert.equal(await getFlag(url,token({sub:''})),false);
+  assert.equal(await getFlag(url,token({common_name:'fixture.access'})),false);
+  assert.equal((await fetch(url+observationRoute,{headers:header(token({email:'other@example.test'}))})).status,401);
+ });
+ await server({sessionMessageIntake:{...composerConfig,privateRoot:inbox}},async url=>assert.equal(await getFlag(url),false));
+ await server({sessionMessageIntake:composerConfig,machineControlFile:machineFile},async url=>{
+  const machineJwt=token({aud:'fixture-machine',email:undefined,common_name:'fixture.access',sub:'',type:'app'});
+  assert.equal((await fetch(url+observationRoute,{headers:{'cf-access-jwt-assertion':machineJwt}})).status,404);
+ });
  await server({sessionMessageIntake:cfg,machineControlFile:machineFile},async url=>assert.equal((await post(url)).status,404));
  await server({sessionMessageIntake:cfg,sessionObservationPublisherUid:undefined},async url=>assert.equal((await post(url)).status,404));
  await server({sessionMessageIntake:{...cfg,ownerBindingKey:cfg.recordKey}},async url=>assert.equal((await post(url)).status,404));
