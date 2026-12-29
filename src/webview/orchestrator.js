@@ -67,8 +67,9 @@
         el('label', { class: 'inline' }, rev, 'auto-request a review when a worker finishes'),
         el('span', { class: 'grow' }),
         workspace ? (workspace.trusted
-          ? el('button', { text: 'Workspace trusted \u2713', title: 'Agents skip their own trust prompt in ' + workspace.folder + '. Click to stop trusting it.', onclick: () => send('untrustWorkspace') })
-          : el('button', { class: 'primary', text: 'Trust this workspace', title: 'Let agents run non-interactively in ' + workspace.folder, onclick: () => send('trustWorkspace') })) : null,
+          ? el('button', { text: 'Workspace trusted \u2713', title: 'Local directory identity verified in ' + workspace.folder + '. Providers retain their own trust checks. Click to revoke local trust.', onclick: () => send('untrustWorkspace') })
+          : el('button', { class: 'primary', text: 'Trust this workspace', title: 'Verify local directory identity; provider trust prompts still apply in ' + workspace.folder, onclick: () => send('trustWorkspace') })) : null,
+        workspace && workspace.copilotTrustStatus ? el('span', { class: 'note', text: 'Copilot list: ' + ({listed:'listed', 'not-listed':'not listed', unavailable:'unavailable'}[workspace.copilotTrustStatus] || 'unavailable'), title: 'Read-only Copilot configuration status, not provider authorization. Approve or revoke through Copilot itself.' }) : null,
         el('button', { text: 'Message Board', title: 'Agent roster, claims and threads (if the BACF Message Board add-on is installed)', onclick: () => send('openMessageBoard') }),
         el('button', { text: 'Agent providers…', onclick: () => send('openProviders') })
       ),

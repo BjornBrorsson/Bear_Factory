@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import { Ticket, Assignee, BoardConfig } from './types';
 import { ConfigParser } from './configParser';
 import { ShellKind, detectShellKind, escapeForDoubleQuotes } from './shellEscape';
-import { isTrusted } from './fleet/trust';
+import { captureNativeDirectory, directoryIdentityCurrent, sameNativePath, TrustedWorkspaceRoot } from './fleet/trust';
 
 export interface LaunchRequest {
   kind: 'cli' | 'vscode-command';
@@ -12,6 +12,8 @@ export interface LaunchRequest {
   assignee: Assignee;
   command: string;
   cwd: string;
+  /** Identity observed at preparation; checked again before terminal dispatch. */
+  cwdIdentity?: TrustedWorkspaceRoot;
   prompt?: string;
   model?: string;
 }
@@ -24,11 +26,11 @@ export interface FormatOptions {
   /** Permission mode for unattended runs and its CLI flag (e.g. --permission-mode smart). */
   permissionMode?: string;
   permissionFlag?: string;
-  /** True when the working folder is a workspace you marked trusted; adds `trustFlag` to the command. */
+  /** Legacy trust options retained for caller compatibility, never used to bypass
+   * a provider's trust check on the asynchronous terminal transport. */
   trusted?: boolean;
   trustFlag?: string;
-  /** Workspaces marked trusted in the extension; prepareLaunch checks the agent's working folder against them. */
-  trustedRoots?: string[];
+  trustedRoots?: readonly unknown[];
   /** Reasoning level for {effort_args}, with its CLI flag (e.g. --reasoning-effort). */
   effort?: string;
   effortFlag?: string;
@@ -223,10 +225,9 @@ export class AgentRunner {
       command = `${command.trimEnd()} ${options.permissionFlag} ${options.permissionMode}`;
     }
 
-    // Workspace trusted in the extension: tell the agent to skip its own trust check (flag is provider-defined, never user text).
-    if (options.trusted && options.trustFlag && /^[\w =.-]+$/.test(options.trustFlag) && !command.includes(options.trustFlag)) {
-      command = `${command.trimEnd()} ${options.trustFlag}`;
-    }
+    // Never auto-inject a trust-disable flag. A queued VS Code terminal cannot
+    // atomically establish its actual shell cwd at execution; the provider's own
+    // trust prompt remains authoritative.
 
     // A reasoning level was chosen but the template has no placeholder: append the effort flag.
     if (effortArgs && !command.includes('{effort_args}')) {
@@ -283,9 +284,13 @@ export class AgentRunner {
 
     if (config.type === 'cli') {
       const cwd = config.workingDir ? config.workingDir.replace('{workspace_root}', workspaceFolder).replace('{board_root}', boardRoot) : workspaceFolder;
-      const trusted = options.trustedRoots ? isTrusted(options.trustedRoots, cwd) : options.trusted;
-      const command = this.formatCliCommand(ticket, assignee, boardRoot, boardConfig, ticketContent, { ...options, trusted });
-      return { kind: 'cli', ticket, assignee, command, cwd, model: options.model };
+      const cwdIdentity = captureNativeDirectory(cwd);
+      if (!cwdIdentity) {
+        vscode?.window.showWarningMessage('Agent working folder is not a verified native directory. Select an existing physical folder.');
+        return null;
+      }
+      const command = this.formatCliCommand(ticket, assignee, boardRoot, boardConfig, ticketContent, options);
+      return { kind: 'cli', ticket, assignee, command, cwd: cwdIdentity.path, cwdIdentity, model: options.model };
     }
 
     if (config.type === 'vscode-command') {
@@ -316,6 +321,13 @@ ${ticket.summary}`;
     return null;
   }
 
+  /** Current physical identity must match preparation. This is a conservative
+   * pre-send check, not an atomic guarantee of the terminal shell's actual cwd. */
+  public static launchDirectoryCurrent(req: LaunchRequest, reportedCwd?: unknown): boolean {
+    return req.kind !== 'cli' || !!req.cwdIdentity && sameNativePath(req.cwd, req.cwdIdentity.path) &&
+      directoryIdentityCurrent(req.cwdIdentity) && (reportedCwd === undefined || sameNativePath(reportedCwd, req.cwdIdentity.path));
+  }
+
   /** Optional hook (set by the fleet controller) that tracks each launch as a session. */
   public static launcher?: (req: LaunchRequest) => Promise<boolean>;
 
@@ -335,6 +347,7 @@ ${ticket.summary}`;
   public static async launchDefault(req: LaunchRequest): Promise<boolean> {
     const vscode = getVsCode();
     if (req.kind === 'cli') {
+      if (!this.launchDirectoryCurrent(req)) return false;
       const base = `Agent: ${req.assignee.name} · ${req.ticket.id || req.ticket.filename}`;
       let name = base;
       let n = 2;
@@ -343,6 +356,7 @@ ${ticket.summary}`;
       if (!terminal) return false;
       terminal.show(false);
       await new Promise(r => setTimeout(r, 600));
+      if (!this.launchDirectoryCurrent(req, (terminal as any).shellIntegration?.cwd?.fsPath)) { terminal.dispose(); return false; }
       terminal.sendText(req.command);
       vscode?.window.showInformationMessage(`Dispatched ticket "${req.ticket.title}" to ${req.assignee.name}.`);
       return true;

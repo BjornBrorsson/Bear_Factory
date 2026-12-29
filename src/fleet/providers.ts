@@ -39,7 +39,7 @@ export interface AgentProvider {
   permissionMode: string;
   /** CLI flag for that (e.g. --permission-mode). */
   permissionFlag?: string;
-  /** Flag added to the command for sessions in a workspace you marked trusted (e.g. devin: --respect-workspace-trust false). */
+  /** Legacy provider trust-bypass flag metadata; never automatically injected on the terminal transport. */
   trustFlag?: string;
   /** Default reasoning level ('' = the model's own default). The orchestrator moves up or down from here per task. */
   defaultReasoning: string;

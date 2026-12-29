@@ -1,4 +1,5 @@
 import * as http from 'http';
+import * as path from 'path';
 import { DaemonClient } from '../daemon/daemonClient';
 import { planHeadlessBoards, BoardPlan } from '../scheduler/headlessBoardPlan';
 import { dashboardHtml, dashboardCss, dashboardJs } from './dashboardAssets';
@@ -13,6 +14,8 @@ import { readTicketTriage, TicketTriage } from './ticketTriage';
 import { readExecutionJobs } from './jobVisibility';
 import { readReviewEvidenceConfig, readReviewEvidence, readReviewAttachment, requestReviewQuestion } from './reviewEvidenceStore';
 import { readScopePlans } from './scopePlanVisibility';
+import { readSessionObservations } from './sessionObservations';
+import {createSessionMessageHttp,isSessionMessagePath,SessionMessageHttpConfig} from './sessionMessageHttp';
 import { FactoryAccessVerifier, FactoryDraftStore, readControlConfig, readMachineControlConfig, readControlJson, KeyFetcher } from './factoryControl';
 
 export interface FactoryDashboardOptions {
@@ -20,6 +23,10 @@ export interface FactoryDashboardOptions {
   boardPaths?: string[];
   snapshotFile?: string;
   capacityFile?: string;
+  sessionObservationFile?: string;
+  sessionObservationPublisherUid?: number;
+  /** Deliberately unavailable to CLI; requires audited private integration. */
+  sessionMessageIntake?:SessionMessageHttpConfig;
   jobDirectory?: string;
   codeResults?: string;
   codePublications?: string;
@@ -43,11 +50,17 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
   const control = options.machineControlFile?readMachineControlConfig(options.machineControlFile):options.controlFile ? readControlConfig(options.controlFile) : undefined;
   assertSeparateDirectLane(options.directTicketLane,[control?.inboxRoot,options.publishQueue,options.publishResults,options.jobDirectory,options.codeResults,options.codePublications,options.codeTests,options.scopePlans]);
   const verifier = control ? new FactoryAccessVerifier(control,options.keyFetcher) : undefined;
+  const reviewEvidence=!machine&&options.reviewEvidenceFile?readReviewEvidenceConfig(options.reviewEvidenceFile):undefined;
+  const messageHttp=createSessionMessageHttp({config:options.sessionMessageIntake,machine,control,verifier,
+    observationFile:options.sessionObservationFile,observationUid:options.sessionObservationPublisherUid,
+    protectedRoots:[options.workspaceRoot,options.controlFile,options.machineControlFile,options.reviewEvidenceFile,control?.inboxRoot,options.publishQueue,options.publishResults,options.jobDirectory,options.codeResults,
+      options.codePublications,options.codeTests,options.scopePlans,options.directTicketLane?.queue,options.directTicketLane?.results,
+      options.snapshotFile?path.dirname(options.snapshotFile):undefined,options.capacityFile?path.dirname(options.capacityFile):undefined,
+      reviewEvidence?.evidenceRoot,reviewEvidence?.questionsDirectory,reviewEvidence?.resultsDirectory,reviewEvidence?.discussionDirectory,...(options.boardPaths||[])]});
   const drafts = control ? new FactoryDraftStore(control.inboxRoot) : undefined;
   const manualCapacity = control ? new ManualCapacityStore(control.inboxRoot) : undefined;
   const publisher=control&&options.publishQueue&&options.publishResults?new TicketPublishQueue(options.publishQueue,options.publishResults):undefined;
   const actions=control?new TicketActionStore(control.inboxRoot,publisher,options.directTicketLane):undefined;
-  const reviewEvidence=!machine&&options.reviewEvidenceFile?readReviewEvidenceConfig(options.reviewEvidenceFile):undefined;
   const canWrite = (board: PortfolioSnapshotBoard | undefined): boolean => board?.mode === 'tickets' && board.writeEnabled === true;
   const ticketBoard = (key: string) => options.snapshotFile ? readPortfolioSnapshot(options.snapshotFile).find(b=>b.tickets?.some(t=>t.detailKey===key)) : undefined;
   const server = http.createServer(async (req, res) => {
@@ -62,6 +75,10 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
     }
     const pathname = (req.url || '/').split('?')[0];
     const send = (body: string, type: string, code = 200) => { res.writeHead(code, { 'Content-Type': type + '; charset=utf-8' }); res.end(body); };
+    if(isSessionMessagePath(req.url||'')){
+      if(!messageHttp)return send('Session messaging not configured','text/plain',404);
+      await messageHttp(req,send);return;
+    }
     if(machine){
       if(!pathname.startsWith('/api/'))return send('Machine API only','text/plain',404);
       if(req.headers.origin!==undefined)return send('Browser origin refused','text/plain',403);
@@ -77,6 +94,17 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
       if(!ticket?.detailKey||['completed','done'].includes(ticket.column.toLowerCase()))return send('Ticket unavailable or completed','text/plain',409);
       const detail=readTicketDetail(options.snapshotFile,ticket.detailKey).detail;return send(JSON.stringify(actions.resolveAuto(id,detail,ticket.title,await readControlJson(req))),'application/json',202);}
       catch{return send('Invalid routing decision, request or stale ticket','text/plain',400);}
+    }
+    if(pathname==='/api/session-observations'){
+      if(machine||!verifier||!control||!options.sessionObservationFile)return send('Session observations not configured','text/plain',404);
+      if(!await verifier.authorized(req.headers['cf-access-jwt-assertion']))return send('Authentication required','text/plain',401);
+      if(req.method!=='GET')return send('Method not allowed','text/plain',405);
+      const observations=readSessionObservations(options.sessionObservationFile,options.sessionObservationPublisherUid);
+      // Actual private intake creation AND separately reviewed UI activation
+      // AND owner-subject proof, never the ordinary read-only control flag.
+      const ownerComposerEnabled=!!messageHttp&&options.sessionMessageIntake?.ownerComposerEnabled===true&&
+        !!await verifier.verifiedMessageOwner(req.headers['cf-access-jwt-assertion']);
+      return send(JSON.stringify({...observations,messageIntakeEnabled:ownerComposerEnabled}),'application/json');
     }
     if(pathname==='/api/actions'){
       if(!verifier||!actions||!await verifier.authorized(req.headers['cf-access-jwt-assertion']))return send('Authentication required','text/plain',401);
@@ -198,7 +226,7 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
     const scopePlans=readScopePlans(options.scopePlans,boards,[options.jobDirectory,options.codeResults,options.codePublications,options.codeTests,options.publishQueue,options.publishResults].filter((d):d is string=>!!d));
     if(scopePlans.configured&&!scopePlans.available)warnings.push('Scope suggestion metadata unavailable.');
     if(scopePlans.partial||scopePlans.invalidRecords)warnings.push('Scope suggestion metadata is partial; unsafe or invalid records were omitted.');
-    send(JSON.stringify({ capacity, sessions, triage, executionJobs, scopePlans, generatedAt: Date.now(), mode: control ? 'supervised-drafts' : 'read-only', controlEnabled: !!control, daemon, boards, warning: warnings.join(' ') || undefined }), 'application/json');
+    send(JSON.stringify({ capacity, sessions, sessionObservationsConfigured: !machine && !!verifier && !!options.sessionObservationFile, triage, executionJobs, scopePlans, generatedAt: Date.now(), mode: control ? 'supervised-drafts' : 'read-only', controlEnabled: !!control, daemon, boards, warning: warnings.join(' ') || undefined }), 'application/json');
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
