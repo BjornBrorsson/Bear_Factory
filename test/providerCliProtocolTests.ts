@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { discoverCliCapabilities, planLocalTurn, planClaudeStop,
+import { discoverCliCapabilities, planLocalTurn, planClaudeStop, planScopedSessionRead,
   type CliProvider, type CliProbeTransport, type ProbeQuery, type CliCapabilities, type HostPlatform,
   type CliBinding, type AccountEvidence, type QuotaEvidence, type BudgetLease,
   type ExecutionProof, type SessionEvidence } from '../src/orchestrator/adapters/providerCliProtocol';
@@ -52,10 +52,10 @@ function req(p:CliProvider,c:CliCapabilities) {
     rateLimitAvailable:true,modelEntitlementVerified:true,
     windows:p==='devin-local'?[]:[300,10080].map(durationMins=>({durationMins,usedPercent:35,resetsAtMs:NOW+1000*60}))};
   const lease:BudgetLease={id:'fixture-lease',provider:p,runnerId:RUNNER,accountSubject:binding.accountSubject,cwd:ROOT,
-    model:quota.model,bucketId:quota.bucketId,expiresAtMs:NOW+1000*60,atomicLeaseVerified:true,
+    model:quota.model,bucketId:quota.bucketId,expiresAtMs:NOW+600_000,atomicLeaseVerified:true,terminalHoldAndRenewVerified:true,
     windows:p==='devin-local'?[]:[300,10080].map(durationMins=>({durationMins,othersReserved:5,requested:10,margin:5,cap:95}))};
   const proof:ExecutionProof={ownerAuthorized:true,isolatedRunnerVerified:true,sandboxVerified:true,
-    extraSpendDisabledVerified:true,noCredentialOverridesVerified:true};
+    extraSpendDisabledVerified:true,noCredentialOverridesVerified:true,noRetryAfterTimeoutVerified:true};
   return {binding,capabilities:c,account,quota,lease,proof,cwd:ROOT,objective:'Run local fixture tests',nowMs:NOW};
 }
 function session(p:CliProvider,state:SessionEvidence['state']='idle'):SessionEvidence {
@@ -92,6 +92,8 @@ async function run(){
     assert.deepEqual(d.capabilities.reads.models?.argv,['models','list','--format','json','--process-model','in-process']);
     assert.equal(d.capabilities.reads.quota,undefined);
     assert.equal(c.capabilities.reads.sessions?.requiresExactCwd,true);
+    assert.equal(d.capabilities.reads.sessions?.scopeMode,'process-cwd');
+    assert.equal(a.capabilities.reads.sessions,undefined);
     assert.equal(c.capabilities.reads.quota,undefined);
     assert.deepEqual(a.capabilities.reads.quota?.argv,['usage','--json']);
     assert.deepEqual(dc.capabilities.reads.account?.argv,['cloud','drs','whoami']);
@@ -131,6 +133,9 @@ async function run(){
     assert.throws(()=>planLocalTurn({...r,lease:{...r.lease,windows:r.lease.windows.map(w=>({...w,othersReserved:65}))}}),/over-cap/);
     assert.throws(()=>planLocalTurn({...r,lease:{...r.lease,windows:r.lease.windows.map(w=>({...w,cap:100}))}}),/over-cap/);
     assert.throws(()=>planLocalTurn({...r,lease:{...r.lease,expiresAtMs:NOW}}),/reservation/);
+    assert.throws(()=>planLocalTurn({...r,lease:{...r.lease,expiresAtMs:NOW+299999}}),/reservation/);
+    assert.throws(()=>planLocalTurn({...r,lease:{...r.lease,terminalHoldAndRenewVerified:false} as unknown as BudgetLease}),/reservation/);
+    assert.throws(()=>planLocalTurn({...r,proof:{...r.proof,noRetryAfterTimeoutVerified:false} as unknown as ExecutionProof}),/proof/);
     assert.throws(()=>planLocalTurn({...r,proof:{...r.proof,extraSpendDisabledVerified:false} as unknown as ExecutionProof}),/proof/);
   });
   await test('free local Devin requires live Free model proof and no priority/model fallback',async()=>{
@@ -141,15 +146,36 @@ async function run(){
     assert.throws(()=>planLocalTurn({...r,quota:{...r.quota,billing:'included-subscription'}}),/free standard/);
     assert.throws(()=>planLocalTurn({...r,quota:{...r.quota,model:'fixture-priority'},lease:{...r.lease,model:'fixture-priority'}}),/entitlement/);
     assert.throws(()=>planLocalTurn({...r,proof:{...r.proof,sandboxVerified:false} as unknown as ExecutionProof}),/Sandbox/);
+    assert.throws(()=>planLocalTurn({...r,objective:'/skill'}),/objective/);
   });
   await test('Claude and Antigravity plans keep bounded args, no unsafe flags or credit fallback',async()=>{
     for(const kind of ['claude-code','antigravity'] as const){
       const {capabilities:c}=await fixture(kind);const r=req(kind,c);const p=planLocalTurn(r);
       assert.equal(p.dispatchable,false);assert.equal(p.timeoutMs,300000);
+      assert.equal(p.timeoutPolicy,'hold-lease-and-reconcile-no-retry');
       assert.equal(p.argv.includes('--dangerously-skip-permissions'),false);
       if(kind==='claude-code') assert.ok(p.argv.includes('--max-turns'));
       else assert.deepEqual(JSON.parse(p.argv[p.argv.indexOf('--settings')+1]),{useG1Credits:false,modelProvider:''});
       assert.throws(()=>planLocalTurn({...r,objective:'--dangerously-skip-permissions'}),/objective/);
+      assert.throws(()=>planLocalTurn({...r,objective:'   /skill do something'}),/objective/);
+    }
+  });
+  await test('Antigravity disables slash expansion only when installed declaration supports the flag',async()=>{
+    const f=fakeFor('antigravity'); f.table['--help']=help(['-p','--conversation','--model','--sandbox','--mode','--settings','--output-format','--print-timeout','--disable-slash-commands'],['login','usage','conversations']);
+    const c=await discoverCliCapabilities(f,'antigravity',RUNNER,'linux',()=>NOW);
+    const p=planLocalTurn(req('antigravity',c)); assert.equal(p.argv.includes('--disable-slash-commands'),true);
+    const old=await fixture('antigravity'); assert.equal(planLocalTurn(req('antigravity',old.capabilities)).argv.includes('--disable-slash-commands'),false);
+  });
+  await test('scoped session read requires exact process cwd or appended argument, never AGY global',async()=>{
+    for(const kind of ['devin-local','claude-code','antigravity'] as const) {
+      const {capabilities:c}=await fixture(kind),r=req(kind,c);
+      if(kind==='antigravity') assert.throws(()=>planScopedSessionRead(r.binding,c,r.account,ROOT,NOW),/scoped/);
+      else {
+        const plan=planScopedSessionRead(r.binding,c,r.account,ROOT,NOW);
+        assert.equal(plan.cwd,ROOT); assert.equal(plan.dispatchable,false);
+        assert.deepEqual(plan.argv,kind==='devin-local'?['list','--format','json']:['agents','--json','--all','--cwd',ROOT]);
+        assert.throws(()=>planScopedSessionRead(r.binding,c,r.account,'/different',NOW),/unverified/);
+      }
     }
   });
   await test('resume exact adopted idle local session only; no latest or duplicate running',async()=>{

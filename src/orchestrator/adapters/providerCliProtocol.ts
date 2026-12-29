@@ -18,7 +18,7 @@ export interface CliProbeTransport {
   probe(runnerId: string, executable: 'devin' | 'claude' | 'agy', query: ProbeQuery): Promise<ProbeResponse>;
 }
 export type ReadKind = 'account' | 'quota' | 'sessions' | 'models';
-export interface ReadPlan { argv: readonly string[]; dispatchable: false; requiresExactCwd?: true; }
+export interface ReadPlan { argv: readonly string[]; dispatchable: false; requiresExactCwd?: true; scopeMode?: 'process-cwd' | 'append-cwd-arg'; }
 export interface CliCapabilities {
   provider: CliProvider; runnerId: string; platform: HostPlatform; detectedAtMs: number;
   version: string | null; installed: boolean;
@@ -90,7 +90,7 @@ export async function discoverCliCapabilities(transport: CliProbeTransport, prov
     const auth = await nested('auth',['auth','--help']);
     if (auth.commands.has('status')) reads.account = planRead(['auth','status']);
     const list = await nested('list',['list','--help']);
-    if (list.flags.has('--format')) reads.sessions = planRead(['list','--format','json']);
+    if (list.flags.has('--format')) reads.sessions = { ...planRead(['list','--format','json']), requiresExactCwd:true, scopeMode:'process-cwd' };
     const models = await nested('models',['models','--help']);
     if (models.commands.has('list')) {
       const modelList = declared(await probe(['models','list','--help']) || '');
@@ -110,7 +110,7 @@ export async function discoverCliCapabilities(transport: CliProbeTransport, prov
     const auth = await nested('auth',['auth','--help']);
     if (auth.commands.has('status')) reads.account = planRead(['auth','status']);
     const agents = await nested('agents',['agents','--help']);
-    if (all(agents,'--json','--all','--cwd')) reads.sessions = { ...planRead(['agents','--json','--all','--cwd']), requiresExactCwd:true };
+    if (all(agents,'--json','--all','--cwd')) reads.sessions = { ...planRead(['agents','--json','--all','--cwd']), requiresExactCwd:true, scopeMode:'append-cwd-arg' };
     // 'sessions' plan is a prefix; separately append an authorized canonical cwd.
     // /usage is interactive; never substitute a model prompt or Console API call.
     if (h.commands.has('stop')) stopFlagPresent = (await probe(['stop','--help'])) !== null;
@@ -121,8 +121,10 @@ export async function discoverCliCapabilities(transport: CliProbeTransport, prov
     const usage = await nested('usage',['usage','--help']);
     if (usage.flags.has('--json')) reads.quota = planRead(['usage','--json']);
     const conversations = await nested('conversations',['conversations','--help']);
-    if (conversations.commands.has('list') && (await probe(['conversations','list','--help'])) !== null)
-      reads.sessions = planRead(['conversations','list']);
+    // The global saved-conversation inventory may span projects and expose titles.
+    // Even when declared, do not expose a list command until a scoped metadata
+    // API (or equivalent separately verified filtering boundary) is available.
+    if (conversations.commands.has('list')) await probe(['conversations','list','--help']);
   }
   let startFlagsPresent = false;
   if (installed && printFlag(h)) {
@@ -164,16 +166,19 @@ export interface BudgetLease {
   id: string; provider: CliProvider; runnerId: string; accountSubject: string; cwd: string;
   model: string; bucketId: string; expiresAtMs: number;
   atomicLeaseVerified: true;
+  terminalHoldAndRenewVerified: true;
   windows: readonly { durationMins: number; othersReserved: number; requested: number; margin: number; cap: number }[];
 }
 export interface ExecutionProof {
   ownerAuthorized: true; isolatedRunnerVerified: true; sandboxVerified: true;
   extraSpendDisabledVerified: true; noCredentialOverridesVerified: true;
+  noRetryAfterTimeoutVerified: true;
 }
 export interface ActionPlan {
   executable: 'devin'|'claude'|'agy'; argv: readonly string[]; cwd: string;
   dispatchable: false; reason: 'live-executor-not-integrated';
   timeoutMs: number;
+  timeoutPolicy: 'hold-lease-and-reconcile-no-retry';
 }
 function fresh(at: number, now: number): boolean {
   return Number.isFinite(at) && Number.isFinite(now) && at <= now && now - at <= 60_000;
@@ -194,13 +199,15 @@ function verifySession(b: CliBinding,s: SessionEvidence,cwd: string,now: number)
       s.cwd!==cwd||!id(s.id)||s.id.startsWith('-')||s.explicitlyAdopted!==true||!fresh(s.observedAtMs,now))
     throw new Error('Session is not freshly scoped and explicitly adopted');
 }
+const LOCAL_TURN_TIMEOUT_MS = 300_000;
 function verifyBudget(b: CliBinding,q: QuotaEvidence,l: BudgetLease,cwd: string,now: number): void {
   if (q.provider!==b.provider||q.runnerId!==b.runnerId||q.accountSubject!==b.accountSubject||
       !fresh(q.observedAtMs,now)||!['cli-verified','account-ui-verified'].includes(q.source)||q.rateLimitAvailable!==true||q.modelEntitlementVerified!==true||
       !id(q.model)||q.model.startsWith('-')||!id(q.bucketId)||/priority|lightning|ultrafast|fusion|adaptive|turbo|fast[-_]?mode/i.test(q.model)||
       l.provider!==b.provider||l.runnerId!==b.runnerId||l.accountSubject!==b.accountSubject||
       l.cwd!==cwd||l.model!==q.model||l.bucketId!==q.bucketId||!id(l.id)||
-      l.atomicLeaseVerified!==true||!Number.isFinite(l.expiresAtMs)||l.expiresAtMs<=now)
+      l.atomicLeaseVerified!==true||l.terminalHoldAndRenewVerified!==true||
+      !Number.isFinite(l.expiresAtMs)||l.expiresAtMs<now+LOCAL_TURN_TIMEOUT_MS)
     throw new Error('Unknown, stale or mismatched entitlement/reservation');
   if (b.provider==='devin-local') {
     // Verified standard local Free catalog only. Do not equate this with Cloud/Max credits.
@@ -221,7 +228,7 @@ function verifyBudget(b: CliBinding,q: QuotaEvidence,l: BudgetLease,cwd: string,
   }
 }
 function makePlan(b: CliBinding,cwd: string,argv: string[],timeoutMs: number): ActionPlan {
-  return { executable:commandFor(b.provider),argv,cwd,dispatchable:false,reason:'live-executor-not-integrated',timeoutMs };
+  return { executable:commandFor(b.provider),argv,cwd,dispatchable:false,reason:'live-executor-not-integrated',timeoutMs,timeoutPolicy:'hold-lease-and-reconcile-no-retry' };
 }
 export function planLocalTurn(params: {
   binding: CliBinding; capabilities: CliCapabilities; account: AccountEvidence;
@@ -232,11 +239,11 @@ export function planLocalTurn(params: {
   verifyScope(b,c,a,cwd,now);
   if (b.provider==='devin-cloud') throw new Error('Cloud launch/resume requires a separate exact repository/organization, overage and remote lifecycle contract');
   if (p.ownerAuthorized!==true||p.isolatedRunnerVerified!==true||p.sandboxVerified!==true||
-      p.extraSpendDisabledVerified!==true||p.noCredentialOverridesVerified!==true)
+      p.extraSpendDisabledVerified!==true||p.noCredentialOverridesVerified!==true||p.noRetryAfterTimeoutVerified!==true)
     throw new Error('Sandbox or subscription-only execution proof missing');
   if (!c.startFlagsPresent) throw new Error('Installed CLI lacks required supported flags');
   if (b.provider==='devin-local'&&c.platform==='win32') throw new Error('Native Devin sandbox unavailable on Windows');
-  if (typeof objective!=='string'||!objective.trim()||objective.length>32000||objective.trimStart().startsWith('-')||objective.includes('\0'))
+  if (typeof objective!=='string'||!objective.trim()||objective.length>32000||/^[\\/-]/.test(objective.trimStart())||objective.includes('\0'))
     throw new Error('Invalid bounded objective');
   verifyBudget(b,q,l,cwd,now);
   const h:Help={flags:new Set(c.flags),commands:new Set(c.commands)};
@@ -262,9 +269,24 @@ export function planLocalTurn(params: {
   } else {
     if(!all(h,'--model','--sandbox','--mode','--settings','--output-format','--print-timeout')) throw new Error('Missing required Antigravity flags');
     argv=['--model',q.model,'--sandbox','--mode','accept-edits','--settings',
-      JSON.stringify({useG1Credits:false,modelProvider:''}),'--output-format','json','--print-timeout','300s',...resume,print,objective];
+      JSON.stringify({useG1Credits:false,modelProvider:''}),'--output-format','json','--print-timeout','300s',...(h.flags.has('--disable-slash-commands')?['--disable-slash-commands']:[]),...resume,print,objective];
   }
-  return makePlan(b,cwd,argv,300_000);
+  return makePlan(b,cwd,argv,LOCAL_TURN_TIMEOUT_MS);
+}
+/** Exact working directory is part of the read plan, not an optional caller hint.
+ * The future reader must strip provider preview/title/raw content before reporting.
+ */
+export function planScopedSessionRead(b: CliBinding,c:CliCapabilities,a:AccountEvidence,cwd:string,now:number): ActionPlan {
+  verifyScope(b,c,a,cwd,now);
+  const read=c.reads.sessions;
+  if (!read||read.requiresExactCwd!==true) throw new Error('No verified scoped session inventory');
+  if (b.provider==='devin-local'&&read.scopeMode==='process-cwd'&&
+      read.argv.join(' ')==='list --format json')
+    return makePlan(b,cwd,[...read.argv],15_000);
+  if (b.provider==='claude-code'&&read.scopeMode==='append-cwd-arg'&&
+      read.argv.join(' ')==='agents --json --all --cwd')
+    return makePlan(b,cwd,[...read.argv,cwd],15_000);
+  throw new Error('No verified scoped session inventory');
 }
 /** Only explicitly adopted Claude background stop is planned. Stop is not a cancellation receipt. */
 export function planClaudeStop(b: CliBinding,c:CliCapabilities,a:AccountEvidence,s:SessionEvidence,

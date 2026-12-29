@@ -15,7 +15,7 @@ through a shell or invoke prompts as a fallback.
 | Devin Local | account status, session list, free model catalog, exact resume, local sandbox where supported | Discover declarations in installed help. Read plans only when declared. Require macOS/Linux native sandbox (Windows CLI does not imply a native sandbox), actual Free standard model catalog, exact runner/account, isolated workspace and lease. |
 | Devin Cloud | cloud identity, persistent remote sessions and remote messages/termination via supported cloud interfaces | Cloud identity read plan only where installed help advertises it. No launch, resume, stop or free-model assumptions. Separate exact remote repository/organization, overage controls, ownership and lifecycle/termination are required. |
 | Claude Code | account status, background session inventory, exact conversation resume, background stop, interactive usage | Personal subscription authentication and fresh quota must be established on the actual local runner. API-billed, unknown or signed-out auth is denied; no headless /usage-as-prompt. Resume uses full conversation UUID only; stop uses a distinct explicitly adopted background-job ID. |
-| Antigravity | CLI account/login status, usage JSON, conversation list, exact conversation continuation; supported OS sandbox | Only plan commands/flags declared by installed help. Never assume a newer `usage` command works on an older CLI. Account identity may not be exposed by status alone. Require actual local auth, sandbox and disabled overage. |
+| Antigravity | CLI account/login status, usage JSON, exact conversation continuation; supported OS sandbox | Only plan commands/flags declared by installed help. Never assume a newer `usage` command works on an older CLI. Account identity may not be exposed by status alone. Require actual local auth, sandbox and disabled overage. Global saved-conversation listing is withheld pending a scoped metadata boundary. |
 
 References:
 - [Devin CLI commands](https://docs.devin.ai/cli/reference/commands)
@@ -31,8 +31,10 @@ Version text alone doesn't enable anything. Help parsing intentionally fails
 closed on unrecognized output layout or flags. Check exact installed flag
 semantics as well before integrating; presence alone cannot prove functioning
 sandbox or permissions. No model inference is used for discovery. Read plans
-must be separately authorized; Claude inventory requires the host append the
-exact authorized cwd, not execute a dangling `--cwd`. Some session list
+must be separately authorized. The scoped session-read planner binds Devin's
+current-directory list to the exact authorized process cwd and appends the
+exact cwd for Claude, never execute a dangling `--cwd`. Antigravity's
+global conversation list is not exposed as a read plan. Some session list
 responses include previews, titles or local metadata; a future collector
 must strip them before returning or persisting any records.
 
@@ -53,13 +55,17 @@ Cloud or bundled cloud credits. For subscribed models both five-hour and
 weekly provider windows and real resets must be available. The admission
 check counts other held reservations, the current reservation and a positive
 margin in each window against at most 95%. It does not impose a real
-provider-enforced hard turn-cost cap. An atomic externally held lease is
-mandatory even for free local models.
+provider-enforced hard turn-cost cap. An atomic externally held lease covering the full planned timeout is
+mandatory even for free local models. The host must prove renewal/hold until
+actual terminal state and no automatic retry after timeout; uncertain
+termination retains the reservation.
 
 Fresh observations expire after one minute. Plans are not executable or
 receipts; reverify everything immediately before use under the authoritative
 persistent BudgetManager and account/worktree/session lease. No automatic
-retry/resume or paid-priority/fast fallback; no shell string interpolation,
+retry/resume or paid-priority/fast fallback; a trimmed leading slash is rejected
+rather than allowing slash/skill expansion, and Antigravity disables expansion
+when the installed help declares the flag; no shell string interpolation,
 trust bypass, unsafe permission flag, account switching or raw token access.
 Local execution declarations request bounded time, safe permission modes
 and sandbox where documented. They are not sufficient evidence of a complete
