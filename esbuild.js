@@ -202,6 +202,8 @@ async function run() {
 
   for (const [entry, out, stub] of [
     ['fleetTests.ts', 'fleetTests.js', false],
+    ['codexAppServerProtocolTests.ts', 'codexAppServerProtocolTests.js', false],
+    ['providerCliProtocolTests.ts', 'providerCliProtocolTests.js', false],
     ['autoRouterTests.ts', 'autoRouterTests.js', false],
     ['jobIntakeTests.ts', 'jobIntakeTests.js', false],
     ['codeCandidateTests.ts', 'codeCandidateTests.js', false],
@@ -241,6 +243,9 @@ async function run() {
     ['src/orchestrator/controlBridge/controlBridgeTests.ts', 'controlBridgeTests.js'],
     ['src/orchestrator/dashboard/jobVisibilityTests.ts', 'jobVisibilityTests.js'],
     ['test/sessionObservationTests.ts', 'sessionObservationTests.js'],
+    ['src/orchestrator/sessionMessages/sessionMessageTests.ts', 'sessionMessageTests.js'],
+    ['src/orchestrator/dashboard/sessionMessageHttpTests.ts', 'sessionMessageHttpTests.js'],
+    ['src/orchestrator/artifacts/artifactRegistryTests.ts', 'artifactRegistryTests.js'],
     ['src/orchestrator/controlBridge/directBridgeRegressionTests.ts', 'directBridgeRegressionTests.js'],
     ['src/orchestrator/dashboard/reviewEvidenceUiTests.ts', 'reviewEvidenceUiTests.js'],
     ['src/orchestrator/dashboard/scopePlanVisibilityTests.ts', 'scopePlanVisibilityTests.js'],
