@@ -31,7 +31,7 @@ async function main(){
  const NOW=2_000_000_000_000;let now=NOW;const iso=(n:number)=>new Date(n).toISOString();
  const row=(extra:object={})=>({alias,revision,source:'dot',state:'running',lastReportedState:'running',freshness:'fresh',lastSeenAt:iso(now),capabilities:{view:true,message:true,pause:false,resume:false},project:'<b>Fixture project</b>',ticket:'DEMO-1',providerSessionId:'PRIVATE-DO-NOT-RENDER',...extra});
  const snapshot=(enabled?:boolean,rows=[row()],extra:object={})=>({configured:true,available:true,stale:false,capturedAt:iso(now),rows,...(enabled===undefined?{}:{messageIntakeEnabled:enabled}),...extra});
- let observed:any=snapshot(),observeStatus=200,postStatus=202,postGate:ReturnType<typeof deferred<any>>|null=null,statusKind='queued',statusBad=false;
+ let observed:any=snapshot(),observeStatus=200,observeGate:ReturnType<typeof deferred<any>>|null=null,postStatus=202,postGate:ReturnType<typeof deferred<any>>|null=null,statusKind='queued',statusBad=false,statusExpiry=NOW+120000;
  const sessions=[{provider:'Other provider',id:'META-ONLY',title:'Metadata-only session',state:'running',kind:'local',lastActivityAt:iso(now)}];
  const overview={generatedAt:NOW,controlEnabled:true,daemon:{running:false},boards:[],capacity:[],sessions,triage:[],sessionObservationsConfigured:true};
  const calls:{path:string;method:string;body?:any;opts?:any}[]=[];
@@ -39,7 +39,7 @@ async function main(){
   calls.push({path,method:opts.method||'GET',body:opts.body===undefined?undefined:JSON.parse(opts.body),opts});
   if(path==='/api/overview')return response(overview);
   if(path==='/api/actions')return response({actions:[]});
-  if(path==='/api/session-observations')return response(observed,observeStatus);
+  if(path==='/api/session-observations')return observeGate?observeGate.promise:response(observed,observeStatus);
   if(path==='/api/session-messages'){
    if(postGate)return postGate.promise;
    if(postStatus!==202)return response({error:'<script>PRIVATE-TOKEN-DO-NOT-RENDER</script>'},postStatus);
@@ -48,7 +48,7 @@ async function main(){
   if(path.startsWith('/api/session-messages/')){
    const id=path.slice('/api/session-messages/'.length);
    const receipt=statusKind==='queued'||statusKind==='delivery-uncertain'?undefined:{state:statusKind,reason:statusKind==='expired'?'expired':statusKind==='blocked'?'route-unavailable':statusKind==='ambiguous'?'delivery-uncertain':'acknowledged',checkedAt:iso(now),acknowledgmentRecorded:statusKind==='provider-accepted'||statusKind==='delivered'};
-   return response({requestId:statusBad?other:id,state:statusKind,expiresAt:iso(now+10000),...(receipt?{receipt}:{}),raw:'<img onerror=evil>PRIVATE-PROVIDER-OUTPUT'});
+   return response({requestId:statusBad?other:id,state:statusKind,expiresAt:iso(statusExpiry),...(receipt?{receipt}:{}),raw:'<img onerror=evil>PRIVATE-PROVIDER-OUTPUT'});
   }
   throw Error('Unexpected request '+path);
  };
@@ -77,7 +77,11 @@ async function main(){
  observed=snapshot(true,[row({revision:nextRevision})]);await load();
  await nodes.sessionMessageForm.dispatch('submit');assert.equal(messages().length,0);assert.equal(nodes.sessionMessageText.value,text);
  observed=snapshot(true,[row()]);await load();
- postStatus=401;await nodes.sessionMessageForm.dispatch('submit');
+ postStatus=401;postGate=deferred<any>();const failed=nodes.sessionMessageForm.dispatch('submit');await flush();
+ observeGate=deferred<any>();const late=vm.runInContext('loadObservedSessions(true)',context);await flush();
+ postGate.resolve(response({error:'PRIVATE-TOKEN-DO-NOT-RENDER'},401));postGate=null;await failed;
+ observeGate.resolve(response(observed));observeGate=null;await late;
+ assert.equal(buttons().length,0,'Pre-error observation cannot restore authorization');
  assert.equal(messages().length,1);const original=messages()[0].body;
  assert.deepEqual(Object.keys(original).sort(),['alias','expectedRevision','requestId','text']);
  assert.equal(original.alias,alias);assert.equal(original.expectedRevision,revision);assert.equal(original.text,text);
@@ -97,19 +101,24 @@ async function main(){
  assert.equal(messages()[2].path,'/api/session-messages/'+original.requestId);assert.equal(messages()[2].method,'GET');
  assert.ok(nodes.sessionMessageResult.textContent.includes('recipient delivery is not confirmed'));
  assert.ok(!nodes.sessionMessageResult.textContent.includes('PRIVATE-PROVIDER-OUTPUT'));
- statusKind='delivered';statusBad=true;await nodes.sessionMessageCheck.dispatch('click');
+ statusKind='delivered';statusExpiry=NOW+120001;await nodes.sessionMessageCheck.dispatch('click');
+ assert.ok(!nodes.sessionMessageResult.textContent.includes('Provider delivery confirmed'));assert.equal(nodes.sessionMessageCheck.disabled,true);
+ statusExpiry=NOW+120000;observed=snapshot(true,[row()]);await load();
+ statusBad=true;await nodes.sessionMessageCheck.dispatch('click');
  assert.ok(!nodes.sessionMessageResult.textContent.includes('Provider delivery confirmed'));assert.equal(nodes.sessionMessageCheck.disabled,true);
  statusBad=false;observed=snapshot(true,[row()]);await load();
  await nodes.sessionMessageCheck.dispatch('click');assert.ok(nodes.sessionMessageResult.textContent.includes('Provider delivery confirmed · recipient read is not confirmed'));
  await nodes.sessionMessageClear.dispatch('click');assert.equal(nodes.sessionMessagePanel.hidden,true);
  box.crypto={getRandomValues:webcrypto.getRandomValues.bind(webcrypto)};
  observed=snapshot(true,[row()]);await load();await buttons()[0].dispatch('click');await input('Second deliberate message');
- postStatus=401;await nodes.sessionMessageForm.dispatch('submit');const second=messages().at(-1)?.body;assert.notEqual(second.requestId,original.requestId);
+ postStatus=202;postGate=deferred<any>();const malformed=nodes.sessionMessageForm.dispatch('submit');await flush();
+ const second=messages().at(-1)?.body;postGate.resolve(response({requestId:second.requestId,state:'queued',duplicate:false,requestedAt:iso(now),expiresAt:iso(now+120001)},202));postGate=null;await malformed;
+ assert.ok(nodes.sessionMessageResult.textContent.includes('Request not confirmed'));assert.equal(nodes.sessionMessageRetry.disabled,true);assert.notEqual(second.requestId,original.requestId);
  assert.match(second.requestId,/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/);
  now+=120001;observed=snapshot(true,[row()]);await load();const before=messages().length;
  assert.equal(nodes.sessionMessageRetry.disabled,true);await nodes.sessionMessageRetry.dispatch('click');assert.equal(messages().length,before);
  assert.ok(nodes.sessionMessageResult.textContent.includes('deadline passed'));
- statusKind='ambiguous';await nodes.sessionMessageCheck.dispatch('click');assert.ok(nodes.sessionMessageResult.textContent.includes('do not send another copy'));
+ statusKind='ambiguous';statusExpiry=NOW+120000;await nodes.sessionMessageCheck.dispatch('click');assert.ok(nodes.sessionMessageResult.textContent.includes('do not send another copy'));
  await nodes.sessionMessageClear.dispatch('click');
  for(const value of [snapshot(true,[row(),row()]),snapshot(true,[row({lastSeenAt:iso(now+1)})]),snapshot(true,[row({capabilities:{message:null}})]),snapshot(false),snapshot(undefined)]){
   observed=value;await load();assert.equal(buttons().length,0);
