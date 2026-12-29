@@ -1,6 +1,7 @@
 import * as assert from 'node:assert/strict';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
+import * as http from 'node:http';
 import * as path from 'path';
 import { startFactoryDashboard, FactoryDashboardOptions } from './factoryDashboard';
 import type { SafeRoute } from '../sessionMessages/protocol';
@@ -36,14 +37,53 @@ const root='/api/session-messages';
 async function server(overrides:Partial<FactoryDashboardOptions>,run:(baseUrl:string)=>Promise<void>){const s=await startFactoryDashboard({...base,...overrides});try{await run('http://127.0.0.1:'+s.port);}finally{await s.close();}}
 const header=(assertion=token())=>({'cf-access-jwt-assertion':assertion,'origin':origin,'content-type':'application/json;charset=utf-8','sec-fetch-site':'same-origin'});
 async function post(url:string,body:BodyInit=JSON.stringify(message),headers:Record<string,string>=header(),suffix=root){return fetch(url+suffix,{method:'POST',headers,body});}
+/** Real raw HTTP client, preserving duplicate header lines and streaming body. */
+function rawPost(url:string,headers:string[],chunks:string[],beforeFinal?:()=>Promise<void>):Promise<{status:number;finished:number}>{
+ return new Promise((resolve,reject)=>{
+  const req=http.request(url+root,{method:'POST',headers:['Host',new URL(url).host,...headers]},res=>{
+   res.resume();res.once('end',()=>resolve({status:res.statusCode||0,finished:Date.now()}));
+  });
+  req.once('error',reject);req.setTimeout(8000,()=>req.destroy(Error('raw fixture timeout')));
+  void(async()=>{for(const chunk of chunks.slice(0,-1))req.write(chunk);if(beforeFinal)await beforeFinal();req.end(chunks[chunks.length-1]||'');})().catch(err=>req.destroy(err));
+ });
+}
+const rawHeaders=(assertion=token())=>['cf-access-jwt-assertion',assertion,'origin',origin,'content-type','application/json','sec-fetch-site','same-origin'];
+const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
 async function main(){
  await server({},async url=>assert.equal((await post(url)).status,404));
  await server({sessionMessageIntake:cfg,machineControlFile:machineFile},async url=>assert.equal((await post(url)).status,404));
  await server({sessionMessageIntake:cfg,sessionObservationPublisherUid:undefined},async url=>assert.equal((await post(url)).status,404));
  await server({sessionMessageIntake:{...cfg,ownerBindingKey:cfg.recordKey}},async url=>assert.equal((await post(url)).status,404));
  await server({sessionMessageIntake:{...cfg,privateRoot:inbox}},async url=>assert.equal((await post(url)).status,404));
+ // Config placement must not overlap a private lane even if queues are disjoint.
+ const misplaced=path.join(lane,'owner-config.json');fs.copyFileSync(controlFile,misplaced);
+ try{await server({sessionMessageIntake:cfg,controlFile:misplaced},async url=>assert.equal((await post(url)).status,404));}
+ finally{fs.unlinkSync(misplaced);}
+ await server({sessionMessageIntake:cfg},async url=>{
+  for(const [name,value,expected] of [['origin',origin,403],['cf-access-jwt-assertion',token(),403],['content-type','application/json',415]] as const){
+   assert.equal((await rawPost(url,[...rawHeaders(),name,value],[JSON.stringify(message)])).status,expected);
+  }
+  assert.equal((await fetch(url+root,{headers:header()})).status,405);
+  assert.equal((await post(url,JSON.stringify(message),header(),root+'/'+requestId)).status,405);
+  assert.equal(fs.readdirSync(path.join(lane,'requests')).length,0);
+ });
+ // Use a new verifier/JWK fetch to observe that initial owner authentication
+ // begins with a live token before the last chunk is sent after expiry.
+ let observedFirstAuth=false;
+ await server({sessionMessageIntake:cfg,keyFetcher:async()=>{observedFirstAuth=true;return [jwk];}},async url=>{
+  const expiration=Math.floor(Date.now()/1000)+2,body=JSON.stringify(message);
+  const response=await rawPost(url,rawHeaders(token({exp:expiration})),[body.slice(0,40),body.slice(40)],async()=>{
+   const deadline=Date.now()+1000;while(!observedFirstAuth&&Date.now()<deadline)await sleep(10);
+   assert.ok(observedFirstAuth&&Date.now()<expiration*1000,'initial JWT checked before expiry');
+   await sleep(Math.max(0,expiration*1000-Date.now()+100));
+  });
+  assert.equal(response.status,401);assert.ok(response.finished>=expiration*1000);
+  assert.equal(fs.readdirSync(path.join(lane,'requests')).length,0);
+ });
  await server({sessionMessageIntake:cfg},async url=>{
   assert.equal((await post(url,JSON.stringify(message),header(token({sub:'',common_name:'fixture.access'})))).status,401);
+  assert.equal((await post(url,JSON.stringify(message),header(token({sub:'synthetic-nonempty-service-subject',common_name:'fixture.access'})))).status,401);
+  assert.equal((await post(url,JSON.stringify(message),header(token({sub:''})))).status,401);
   assert.equal((await post(url,JSON.stringify(message),header(token({email:'other@example.test'})))).status,401);
   assert.equal((await post(url,JSON.stringify(message),header(token({exp:Math.floor(Date.now()/1000)-1})))).status,401);
   assert.equal((await post(url,JSON.stringify(message),{...header(),origin:'https://other.example.test'})).status,403);
@@ -71,6 +111,7 @@ async function main(){
   const statusText=await status.text();assert.equal(JSON.parse(statusText).state,'queued');assert.ok(!statusText.includes(message.text)&&!statusText.includes('routeBinding'));
   assert.equal((await fetch(url+root+'/'+requestId,{headers:header(token({sub:'another-owner-subject'}))})).status,404);
   assert.equal((await fetch(url+root+'/'+requestId,{headers:header(token({email:'another@example.test'}))})).status,401);
+  assert.equal((await fetch(url+root+'/'+requestId+'?status=1',{headers:header()})).status,404);
  });
  console.log('PASS real loopback HTTP: disabled/default/machine, actual signed JWT, owner-bound status, exact origin/type/size/JSON, stale route, immutable queued receipt and no external action');
 }

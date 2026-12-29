@@ -53,7 +53,7 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
   const reviewEvidence=!machine&&options.reviewEvidenceFile?readReviewEvidenceConfig(options.reviewEvidenceFile):undefined;
   const messageHttp=createSessionMessageHttp({config:options.sessionMessageIntake,machine,control,verifier,
     observationFile:options.sessionObservationFile,observationUid:options.sessionObservationPublisherUid,
-    protectedRoots:[options.workspaceRoot,control?.inboxRoot,options.publishQueue,options.publishResults,options.jobDirectory,options.codeResults,
+    protectedRoots:[options.workspaceRoot,options.controlFile,options.machineControlFile,options.reviewEvidenceFile,control?.inboxRoot,options.publishQueue,options.publishResults,options.jobDirectory,options.codeResults,
       options.codePublications,options.codeTests,options.scopePlans,options.directTicketLane?.queue,options.directTicketLane?.results,
       options.snapshotFile?path.dirname(options.snapshotFile):undefined,options.capacityFile?path.dirname(options.capacityFile):undefined,
       reviewEvidence?.evidenceRoot,reviewEvidence?.questionsDirectory,reviewEvidence?.resultsDirectory,reviewEvidence?.discussionDirectory,...(options.boardPaths||[])]});
