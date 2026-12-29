@@ -41,7 +41,13 @@ function secureHeaders(res:http.ServerResponse):void {
 function validEnvelope(req:http.IncomingMessage,port:number):boolean {
   // The trusted tunnel must preserve a fixed loopback Host at the origin.
   if(req.socket.remoteAddress!=='127.0.0.1'||headerCount(req,'host')!==1||req.headers.host!=='127.0.0.1:'+port)return false;
-  if(req.headers.origin!==undefined||req.headers.cookie!==undefined||req.headers['sec-fetch-site']!==undefined||
+  // Cloudflare Access may accompany its signed assertion with the identical CF_Authorization cookie.
+  // Never authenticate from a cookie. Only tolerate the one exact duplicate of the assertion.
+  const cookie=req.headers.cookie, assertion=req.headers['cf-access-jwt-assertion'];
+  if(cookie!==undefined && (headerCount(req,'cookie')!==1 || headerCount(req,'cf-access-jwt-assertion')!==1 ||
+     typeof assertion!=='string' || assertion.length>20_000 || !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(assertion) ||
+     cookie!=='CF_Authorization='+assertion))return false;
+  if(req.headers.origin!==undefined||req.headers['sec-fetch-site']!==undefined||
      (req.headers['sec-fetch-mode']!==undefined&&req.headers['sec-fetch-mode']!=='cors')||req.headers['sec-fetch-dest']!==undefined||req.headers.upgrade!==undefined)return false;
   const single=['cf-access-jwt-assertion','content-type','content-length','content-encoding','transfer-encoding','accept','mcp-method','mcp-name','mcp-protocol-version','mcp-session-id'];
   if(single.some(h=>headerCount(req,h)>1)||req.headers['transfer-encoding']!==undefined||req.headers['content-encoding']!==undefined||

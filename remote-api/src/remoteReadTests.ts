@@ -2,6 +2,7 @@ import * as assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as http from 'node:http';
+import * as net from 'node:net';
 import * as crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
@@ -125,6 +126,35 @@ test('standalone REST + actual MCP SDK fixture',async t=>{
       assert.equal((await request('/v1/status',{'content-length':'2'},'GET','{}')).status,400);
       assert.equal((await request('/mcp')).status,405);
       assert.equal((await request('/mcp',{'content-type':'text/plain','content-length':'2'},'POST','{}')).status,415);
+    });
+    await t.test('Cloudflare Access may deliver an identical assertion as its sole cookie; cookie is never auth',async()=>{
+      const cookie='CF_Authorization='+token;
+      assert.equal((await request('/v1/status',{cookie})).status,200);
+      assert.equal((await simpleRequest(port,'/v1/status',{cookie})).status,403);
+      for(const value of [cookie+'; other=1',cookie+'; '+cookie,'other='+token,'CF_Authorization='+jwt({common_name:'other.access'}),'CF_Authorization='+encodeURIComponent(token).replace('.', '%2E'),'CF_Authorization="'+token+'"']){
+        assert.equal((await request('/v1/status',{cookie:value})).status,403);
+      }
+      assert.equal((await request('/v1/status',{cookie,origin:'https://evil.invalid'})).status,403);
+      assert.equal((await request('/v1/status',{cookie,'sec-fetch-site':'same-origin'})).status,403);
+      assert.equal((await request('/v1/status',{cookie,'cf-access-jwt-assertion':[token,token]})).status,403);
+      const rawDuplicate=await new Promise<string>((resolve,reject)=>{
+        const c=net.connect(port,'127.0.0.1',()=>c.write('GET /v1/status HTTP/1.1\r\nHost: 127.0.0.1:'+port+'\r\nConnection: close\r\nCF-Access-Jwt-Assertion: '+token+'\r\nCookie: '+cookie+'\r\nCookie: '+cookie+'\r\n\r\n'));
+        let raw='';c.setEncoding('utf8');c.on('data',x=>raw+=x);c.on('error',reject);c.on('end',()=>resolve(raw));
+      });assert.match(rawDuplicate,/^HTTP\/1\.1 403 /);
+      for(const invalid of [jwt({sub:'owner-subject',email:'owner@example.invalid'}),jwt({aud:ownerAudience}),jwt({exp:Math.floor(Date.now()/1000)-1}),jwt({}, {alg:'none'})]){
+        assert.equal((await request('/v1/status',{'cf-access-jwt-assertion':invalid,cookie:'CF_Authorization='+invalid})).status,401);
+      }
+      const body=JSON.stringify({jsonrpc:'2.0',id:1,method:'server/discover'});
+      assert.equal((await request('/mcp',{cookie,'content-type':'application/json','transfer-encoding':'chunked'},'POST',body)).status,403);
+      assert.equal((await request('/v1/status',{cookie,upgrade:'websocket'})).status,403);
+      const wrong=jwt({common_name:'other.access'});
+      assert.equal((await request('/v1/status',{'cf-access-jwt-assertion':wrong,cookie:'CF_Authorization='+wrong})).status,401);
+      const forged=token.split('.');forged[2]=Buffer.alloc(256,1).toString('base64url');
+      const bad=forged.join('.');assert.equal((await request('/v1/status',{'cf-access-jwt-assertion':bad,cookie:'CF_Authorization='+bad})).status,401);
+      const client=new Client({name:'factory-cookie-test',version:'1.0'},{versionNegotiation:{mode:{pin:'2026-07-28'}}});
+      try{await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:'+port+'/mcp'),{requestInit:{headers:{...auth,cookie}}}));
+        const r=await client.callTool({name:'factory_status',arguments:{}});assert.ok(!r.isError);assert.deepEqual(r.structuredContent,await get('/v1/status'));
+      }finally{await client.close();}
     });
     await t.test('status and exact ticket only project scope, private text/path/identity removed',async()=>{
       const overview=await get('/v1/status');assert.equal(overview.mode,'read-only');assert.equal(overview.portfolio.projects.length,1);
