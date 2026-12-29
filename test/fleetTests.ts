@@ -12,7 +12,7 @@ import { ProviderRegistry, createProvider, providerToAssignee, sanitizeProvider,
 import { SessionLauncher, SessionManager, Session, JsonFleetStore } from '../src/fleet/sessions';
 import { appendWorkLog, changedSince, formatWorkLogEntry, summarizeOutput } from '../src/fleet/outcome';
 import { countPermissionDenials } from '../src/fleet/limits';
-import { addCopilotTrustedFolder, removeCopilotTrustedFolder, copilotTrusts, isTrusted } from '../src/fleet/trust';
+import { addCopilotTrustedFolder, removeCopilotTrustedFolder, copilotTrusts, isTrusted, captureNativeDirectory, sameNativePath } from '../src/fleet/trust';
 import { detectFatal, detectLimit, detectAttention, modelTier, requiredTier, pickFallback } from '../src/fleet/limits';
 import { modelFor, pickReviewer, planWork, priorityRank } from '../src/fleet/scheduler';
 
@@ -278,31 +278,110 @@ async function main() {
   check(detectFatal('Reading src/index.ts\nRunning tests... 12 passed') === null && detectFatal('I trusted the tests and signed the release notes') === null, 'ordinary output is not flagged');
 
   console.log('\n--- workspace trust ---');
-  const trustHome = fs.mkdtempSync(path.join(os.tmpdir(), 'home-'));
-  fs.mkdirSync(path.join(trustHome, '.copilot'));
-  const cfgFile = path.join(trustHome, '.copilot', 'config.json');
-  fs.writeFileSync(cfgFile, '// User settings belong in settings.json.\n// This file is managed automatically.\n{\n  "firstLaunchAt": "2026-01-01T00:00:00.000Z",\n  "trustedFolders": ["C:\\\\ExampleWorkspace"],\n  "recentModelIds": ["kimi-k3"]\n}\n');
-  const r1 = addCopilotTrustedFolder('C:\\Work\\Proj', trustHome);
-  const txt = fs.readFileSync(cfgFile, 'utf8');
-  check(r1.changed && txt.startsWith('// User settings belong in settings.json.\n// This file is managed automatically.\n'), 'Copilot config: the folder is added and the comment header is kept');
-  const parsed = JSON.parse(txt.split('\n').filter(l => !l.startsWith('//')).join('\n'));
-  check(parsed.trustedFolders.length === 2 && parsed.recentModelIds[0] === 'kimi-k3' && parsed.firstLaunchAt === '2026-01-01T00:00:00.000Z', 'other settings are untouched');
-  check(addCopilotTrustedFolder('c:\\work\\proj', trustHome).changed === false && copilotTrusts('C:\\WORK\\PROJ', trustHome), 'adding again (any letter case) changes nothing');
-  check(removeCopilotTrustedFolder('C:\\Work\\Proj', trustHome).changed && !copilotTrusts('C:\\Work\\Proj', trustHome) && copilotTrusts('C:\\ExampleWorkspace', trustHome), 'removing only removes that folder');
-  fs.writeFileSync(cfgFile, '{ not json');
-  let threw = false;
-  try { addCopilotTrustedFolder('C:\\x', trustHome); } catch { threw = true; }
-  check(threw && fs.readFileSync(cfgFile, 'utf8') === '{ not json', 'an unreadable config is never overwritten');
-  fs.rmSync(trustHome, { recursive: true, force: true });
+  // Real native directories: Windows syntax is not interpreted as a local path
+  // on POSIX. Canonicalize the OS temp parent (it may itself be an alias).
+  const trustHome = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), 'home-'));
+  try {
+    const workspace=path.join(trustHome,'Workspace'), child=path.join(workspace,'child'),
+      sibling=workspace+'2', other=path.join(trustHome,'Other'), caseAlias=path.join(trustHome,'workspace');
+    for(const dir of [child,sibling,other])fs.mkdirSync(dir,{recursive:true});
+    const distinctCase=!fs.existsSync(caseAlias);
+    if(distinctCase)fs.mkdirSync(caseAlias);
+    const approved=captureNativeDirectory(workspace);
+    check(!!approved,'captures an actual native workspace directory identity');
+    if(!approved)throw Error('Native trust fixture could not be captured');
+    check(isTrusted([approved],workspace)&&isTrusted([approved],child),'native approved root and actual physical child are trusted');
+    check(!isTrusted([approved],sibling)&&!isTrusted([approved],other),'shared-prefix sibling and untrusted native directory are rejected');
+    check(!isTrusted([approved],path.join(workspace,'missing'))&&!isTrusted([approved],'Workspace')&&
+      !isTrusted([approved],workspace+path.sep+'..'+path.sep+'Other'),'missing, relative and raw traversal paths are rejected');
+    check(!isTrusted([workspace],workspace),'legacy string-only root requires explicit retrust');
+    if(distinctCase){
+      check(!isTrusted([approved],caseAlias)&&!sameNativePath(workspace,caseAlias),'case-distinct physical folders never inherit trust');
+    }else if(process.platform==='win32'){
+      check(sameNativePath(workspace,caseAlias)&&isTrusted([approved],caseAlias),
+        'Windows native case alias resolves to the same physical identity');
+    }else{
+      // A POSIX case-insensitive mount is possible; an unresolved spelling alias
+      // is intentionally not accepted merely because its letters match.
+      check(isTrusted([approved],caseAlias)===sameNativePath(workspace,caseAlias),
+        'POSIX case alias never broadens trust beyond verified physical equality');
+    }
+    if(process.platform==='win32'){
+      const driveRelative=path.parse(workspace).root.slice(0,2)+'Workspace';
+      check(!captureNativeDirectory(driveRelative)&&!captureNativeDirectory('\\Workspace'),'native Windows drive-relative and root-relative aliases are rejected');
+    }else{
+      check(!captureNativeDirectory('C:\\ExampleWorkspace')&&!isTrusted([approved],'C:\\ExampleWorkspace\\child'),
+        'foreign Windows drive/backslash paths are rejected on POSIX');
+    }
+    const link=path.join(workspace,'outside-link'), rootLink=path.join(trustHome,'root-link');
+    fs.symlinkSync(other,link,process.platform==='win32'?'junction':'dir');
+    fs.symlinkSync(workspace,rootLink,process.platform==='win32'?'junction':'dir');
+    check(!captureNativeDirectory(link)&&!isTrusted([approved],link)&&!captureNativeDirectory(rootLink),
+      'symlink/junction child escape and symlinked root are rejected');
 
-  check(isTrusted(['C:\\ExampleWorkspace'], 'C:\\ExampleWorkspace\\sub\\dir') && isTrusted(['c:\\ExampleWorkspace'], 'C:\\ExampleWorkspace') && !isTrusted(['C:\\ExampleWorkspace'], 'C:\\ExampleWorkspace2'), 'trust covers the folder and its subfolders, not look-alike siblings');
-  const devinAssignee: Assignee = { id: 'devin', name: 'Devin', type: 'agent', agentConfig: { type: 'cli', command: 'devin {model_args} -p "{task}"', workingDir: 'C:\\ExampleWorkspace' } };
-  const trustedCmd = (await AgentRunner.prepareLaunch(mkTicket(), devinAssignee, 'C:\\ExampleWorkspace\\Tickets', undefined, { trustedRoots: ['C:\\ExampleWorkspace'], trustFlag: '--respect-workspace-trust false', model: 'swe-2-high', modelFlag: '--model' }))!;
-  check(trustedCmd.command.endsWith('--respect-workspace-trust false') && trustedCmd.command.includes('--model swe-2-high'), 'Devin sessions in a trusted workspace get --respect-workspace-trust false');
-  const untrustedCmd = (await AgentRunner.prepareLaunch(mkTicket(), devinAssignee, 'C:\\ExampleWorkspace\\Tickets', undefined, { trustedRoots: ['D:\\Other'], trustFlag: '--respect-workspace-trust false' }))!;
-  check(!untrustedCmd.command.includes('respect-workspace-trust'), 'no flag in a workspace that was not marked trusted');
-  const evilFlag = (await AgentRunner.prepareLaunch(mkTicket(), devinAssignee, 'C:\\ExampleWorkspace\\Tickets', undefined, { trustedRoots: ['C:\\ExampleWorkspace'], trustFlag: '--x; rm -rf ~' }))!;
-  check(!evilFlag.command.includes('rm -rf'), 'a malformed trust flag is never put on the command line');
+    fs.mkdirSync(path.join(trustHome,'.copilot'));
+    const cfgFile=path.join(trustHome,'.copilot','config.json');
+    fs.writeFileSync(cfgFile,'// User settings belong in settings.json.\n// This file is managed automatically.\n'+
+      JSON.stringify({firstLaunchAt:'2026-01-01T00:00:00.000Z',trustedFolders:[workspace],recentModelIds:['kimi-k3']},null,2)+'\n');
+    const r1=addCopilotTrustedFolder(other,trustHome);
+    const txt=fs.readFileSync(cfgFile,'utf8');
+    check(r1.changed&&txt.startsWith('// User settings belong in settings.json.\n// This file is managed automatically.\n'),
+      'Copilot config: native folder is added and comment header is kept');
+    const parsed=JSON.parse(txt.split('\n').filter(l=>!l.startsWith('//')).join('\n'));
+    check(parsed.trustedFolders.length===2&&parsed.recentModelIds[0]==='kimi-k3'&&parsed.firstLaunchAt==='2026-01-01T00:00:00.000Z',
+      'other Copilot settings are untouched');
+    check(!addCopilotTrustedFolder(other,trustHome).changed&&copilotTrusts(other,trustHome),'exact native folder replay changes nothing');
+    if(distinctCase){
+      check(!copilotTrusts(caseAlias,trustHome)&&addCopilotTrustedFolder(caseAlias,trustHome).changed,
+        'Copilot case-distinct native folder requires its own explicit list entry');
+      check(removeCopilotTrustedFolder(caseAlias,trustHome).changed&&copilotTrusts(workspace,trustHome),
+        'removing case-distinct folder preserves separate original entry');
+    }else if(sameNativePath(workspace,caseAlias)){
+      check(!addCopilotTrustedFolder(caseAlias,trustHome).changed&&copilotTrusts(caseAlias,trustHome),
+        'Copilot native alias of same physical identity is not duplicated');
+    }else{
+      check(!copilotTrusts(caseAlias,trustHome),'unresolved POSIX case alias does not inherit Copilot status');
+    }
+    let rejected=false;try{addCopilotTrustedFolder(rootLink,trustHome);}catch{rejected=true;}
+    check(rejected,'Copilot symlink alias cannot be added through automatic local trust action');
+    check(removeCopilotTrustedFolder(other,trustHome).changed&&!copilotTrusts(other,trustHome)&&copilotTrusts(workspace,trustHome),
+      'removing only removes that native directory');
+    fs.writeFileSync(cfgFile,'{ not json');
+    let threw=false;try{addCopilotTrustedFolder(other,trustHome);}catch{threw=true;}
+    check(threw&&fs.readFileSync(cfgFile,'utf8')==='{ not json','unreadable Copilot config is never overwritten');
+
+    const flag='--respect-workspace-trust false';
+    const assigneeFor=(cwd:string):Assignee=>({id:'devin',name:'Devin',type:'agent',
+      agentConfig:{type:'cli',command:'devin {model_args} -p "{task}"',workingDir:cwd}});
+    const prepare=(cwd:string,extra:any={})=>AgentRunner.prepareLaunch(mkTicket(),assigneeFor(cwd),child,undefined,
+      {trustedRoots:[approved],trustFlag:flag,model:'swe-2-high',modelFlag:'--model',...extra});
+    const trustedCmd=await prepare(child);
+    check(!!trustedCmd&&AgentRunner.launchDirectoryCurrent(trustedCmd)&&trustedCmd.command.includes('--model swe-2-high')&&
+      !trustedCmd.command.includes(flag),'approved native directory is verified but asynchronous terminal gets no trust-disable flag');
+    const untrustedCmd=await prepare(other,{trusted:true});
+    check(!!untrustedCmd&&AgentRunner.launchDirectoryCurrent(untrustedCmd)&&!untrustedCmd.command.includes('respect-workspace-trust'),
+      'new untrusted native folder or caller-supplied trusted bool never receives bypass flag');
+    check(!AgentRunner.formatCliCommand(mkTicket(),assigneeFor(child),child,undefined,'b',{trusted:true,trustFlag:flag}).includes(flag),
+      'standalone formatter cannot inject trust-disable flag');
+    const evilFlag=await prepare(child,{trustFlag:'--x; rm -rf ~'});
+    check(!!evilFlag&&!evilFlag.command.includes('rm -rf'),'malformed trust flag never enters command');
+    check(!await prepare(link)&&!await prepare(rootLink)&&!await prepare(path.join(workspace,'missing'))&&
+      !await prepare('Workspace')&&!await prepare(workspace+path.sep+'..'+path.sep+'Other'),
+      'invalid/escape/foreign-relative or missing cwd cannot prepare a terminal launch');
+    if(trustedCmd){
+      check(!AgentRunner.launchDirectoryCurrent({...trustedCmd,cwd:other})&&!AgentRunner.launchDirectoryCurrent({...trustedCmd,cwdIdentity:undefined}),
+        'changed or missing preparation identity fails closed before dispatch');
+      check(AgentRunner.launchDirectoryCurrent(trustedCmd,child)&&!AgentRunner.launchDirectoryCurrent(trustedCmd,other),
+        'reported terminal cwd must match prepared physical directory when available');
+    }
+    // Same pathname replaced, not just renamed string. The stored root and the
+    // previously prepared cwd cannot authorize the new physical directory.
+    fs.renameSync(workspace,workspace+'-old');fs.mkdirSync(child,{recursive:true});
+    check(!isTrusted([approved],workspace)&&!isTrusted([approved],child),'replacement directory does not inherit durable trust identity');
+    check(!trustedCmd||!AgentRunner.launchDirectoryCurrent(trustedCmd),'queued launch is rejected after cwd replacement');
+    let changedRejected=false;try{addCopilotTrustedFolder(workspace,trustHome,approved);}catch{changedRejected=true;}
+    check(changedRejected,'explicit Copilot edit rejects directory identity changed after approval');
+  } finally { fs.rmSync(trustHome,{recursive:true,force:true}); }
 
   console.log('\n--- unattended permissions, outcomes and Work Log ---');
   check(countPermissionDenials('x\nPermission denied because no interactive user response was available.\n...\nPermission denied because no interactive user response was available.') === 2 && countPermissionDenials('all good') === 0, 'counts "no one to approve" denials');

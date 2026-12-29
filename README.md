@@ -105,6 +105,35 @@ Optional `publish-code-drafts`, `verify-code-tests` and `merge-code-prs` CLI wor
 
 The optional visual-review lane uses `collect-review-evidence` to collect only explicitly referenced bounded, revision-pinned private PNG/JPEG/WebP evidence. Keep its evidence store private and separate from any source checkout. `--review-evidence /path/to/private/review-evidence.json` configures the authenticated ticket detail drawer, not a public image endpoint. Review questions are owner-authenticated, blob-bound, explicit messages and do not approve, reject, assign, change status or merge. `publish-review-questions --config /path/to/private/review-questions.json` uses each registered project's existing Markdown MessageBoard recipient folders; set the optional project `ownerRecipient` to a safe configured recipient slug (default `owner`). Verify that both recipient folders and permissions are appropriate before enabling the publisher. Reply messages are display-only text and never executable instructions. No evidence files or messages are bundled.
 
+### Local fleet workspace trust
+
+The VS Code terminal fleet records explicitly approved local directory identity
+(device, inode, birth time, canonical native path), not a portable name or
+provider execution credential. Old string-only trusted workspace settings need
+explicit retrust. Relative, missing, foreign, symlink/junction-root or escaped
+directories are not trusted. Case-distinct physical folders are separate; an
+existing native case alias is accepted only if its physical identity and path
+can be verified. For conservative local trust, UNC/device paths and unresolved
+aliases are not supported. Replacement of a folder under the same name does not
+inherit its old local grant.
+
+A prepared CLI working directory is checked again immediately before terminal
+command submission; an available shell-reported cwd must also match. The VS Code terminal is asynchronous and shell startup or
+external changes may change the actual working directory after any filesystem
+check. Therefore Factory **does not automatically inject** provider
+trust-disable flags (including legacy Devin trust flag metadata, even for an
+approved local directory). The provider's own workspace-trust check remains in
+force; approve a native prompt interactively when needed, then resume manually.
+Local status and legacy settings never authorize a provider safety bypass.
+This does not validate arbitrary user-configured shell command templates or
+provide a race-free sandbox; terminal execution needs a separate verified process
+boundary before any future automatic trust-bypass feature could be considered.
+
+The explicit Copilot trust action can add/remove a verified native folder in
+Copilot's own trust list, after owner confirmation; its path-based trust
+semantics are controlled by Copilot itself. Factory local identity status is
+separate. A generic settings save cannot grant workspace trust.
+
 ## Development and safety
 
 ```sh

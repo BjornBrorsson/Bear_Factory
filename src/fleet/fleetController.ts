@@ -12,7 +12,7 @@ import { claim, findMessageBoard, readClaims, release } from './messageBoard';
 import { FatalInfo, LimitInfo, countPermissionDenials, detectAttention, detectFatal, detectLimit, pickFallback, stripAnsi } from './limits';
 import { appendWorkLog, changedSince, formatWorkLogEntry, gitStatusSet, summarizeOutput, writeSessionLog } from './outcome';
 import { findForKind } from './detect';
-import { addCopilotTrustedFolder, copilotTrusts, isTrusted, removeCopilotTrustedFolder } from './trust';
+import { addCopilotTrustedFolder, captureNativeDirectory, copilotTrusts, directoryIdentityCurrent, isTrusted, removeCopilotTrustedFolder, sameNativePath, TrustedWorkspaceRoot } from './trust';
 import { CatalogIndex, CatalogStore, FusionCombo, fusionCombos, parseImportedList, providerPatches } from './catalog';
 import { JsonSpeedStore, SpeedBook } from './speed';
 import { Objective, OptimizerContext, estimateRun } from './optimizer';
@@ -43,8 +43,8 @@ export interface FleetSettings {
   keepModelVersions: number;
   /** Never pick a model weaker than this (1 small - 5 frontier) for automatic assignments. */
   minTier: number;
-  /** Workspace folders you marked trusted: agents started in them skip their own trust prompt where they support it. */
-  trustedWorkspaces: string[];
+  /** Local physical directory grants; old string-only settings require retrust. */
+  trustedWorkspaces: (TrustedWorkspaceRoot | string)[];
 }
 
 const DEFAULT_SETTINGS: FleetSettings = {
@@ -120,8 +120,9 @@ class TerminalLauncher implements SessionLauncher {
   }
 
   public async launch(session: Session, payload: LaunchRequest): Promise<boolean> {
-    this.onStart?.(session, payload.cwd);
+    if (!AgentRunner.launchDirectoryCurrent(payload)) return false;
     if (payload.kind === 'vscode-command') {
+      this.onStart?.(session, payload.cwd);
       await AgentRunner.launchDefault(payload);
       // An IDE chat has no process we can watch: free the slot right away.
       setTimeout(() => this.manager.ended(session.id, 0, 'Handed to IDE chat'), 0);
@@ -144,6 +145,12 @@ class TerminalLauncher implements SessionLauncher {
     while (!(terminal as any).shellIntegration && Date.now() < deadline) {
       await new Promise(r => setTimeout(r, 100));
     }
+    // A queued launch may have waited while its original directory was replaced.
+    // Do not send a command if that physical identity no longer matches.
+    if (!AgentRunner.launchDirectoryCurrent(payload, (terminal as any).shellIntegration?.cwd?.fsPath)) {
+      this.terminals.delete(session.id);terminal.dispose();return false;
+    }
+    this.onStart?.(session, payload.cwd);
     const si = (terminal as any).shellIntegration;
     if (si && typeof si.executeCommand === 'function') {
       const exec = si.executeCommand(payload.command);
@@ -348,13 +355,21 @@ export class FleetController {
 
   private loadSettings(): FleetSettings {
     try {
-      return { ...DEFAULT_SETTINGS, ...JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) };
+      const settings = { ...DEFAULT_SETTINGS, ...JSON.parse(fs.readFileSync(this.settingsPath, 'utf8')) };
+      if (!Array.isArray(settings.trustedWorkspaces)) settings.trustedWorkspaces = [];
+      return settings;
     } catch {
       return { ...DEFAULT_SETTINGS };
     }
   }
 
   public saveSettings(patch: Partial<FleetSettings>): FleetSettings {
+    // Generic settings messages cannot grant or revoke directory identity trust.
+    const { trustedWorkspaces: _ignored, ...ordinary } = patch;
+    return this.persistSettings(ordinary);
+  }
+
+  private persistSettings(patch: Partial<FleetSettings>): FleetSettings {
     const next = { ...this.settings, ...patch };
     next.intervalSeconds = Math.min(3600, Math.max(10, Math.round(Number(next.intervalSeconds)) || 30));
     next.maxNewPerTick = Math.min(20, Math.max(1, Math.round(Number(next.maxNewPerTick)) || 3));
@@ -693,42 +708,48 @@ export class FleetController {
 
   /**
    * "Trust this workspace" for every provider. Providers differ:
-   *  - flag-based (Devin): the extension adds trustFlag (--respect-workspace-trust false) to sessions started in this folder
+   *  - flag-based providers: their native trust prompt remains in force; the
+   *    asynchronous terminal cannot atomically prove actual shell cwd
    *  - Copilot CLI: the folder is added to trustedFolders in ~/.copilot/config.json
    *  - others: no known trust mechanism; they are listed so you know to approve their prompt once
    */
   public async trustWorkspace(folder = this.currentWorkspace(), confirm = true): Promise<string> {
     if (!folder) return 'No workspace folder is open.';
+    const target = captureNativeDirectory(folder);
+    if (!target) return 'Cannot trust a missing, relative, symlinked or unverified native directory.';
     const providers = this.registry.list().filter(p => p.enabled && p.type === 'cli');
     const lines = providers.map(p => {
-      if (p.trustFlag) return `${p.name}: sessions here will run with "${p.trustFlag}"`;
+      if (p.trustFlag) return `${p.name}: approve its native workspace trust prompt; automatic trust bypass is disabled`;
       if (p.kind === 'copilot-cli') return `${p.name}: adds the folder to trustedFolders in ~/.copilot/config.json`;
       return `${p.name}: no known trust setting (approve its prompt once if it asks)`;
     });
-    if (confirm) {
+    if (!confirm) return 'Explicit confirmation is required to trust a directory.';
+    {
       const pick = await vscode.window.showWarningMessage(
-        `Trust ${folder} for your agents? This lets them run non-interactively here without asking.`,
+        `Trust the local directory ${target.path}? Provider safety checks still apply.`,
         { modal: true, detail: lines.join('\n') || 'No providers configured.' },
         'Trust this workspace'
       );
       if (pick !== 'Trust this workspace') return 'Cancelled.';
     }
-    this.saveSettings({ trustedWorkspaces: [...new Set([...this.settings.trustedWorkspaces, folder])] });
+    if (!directoryIdentityCurrent(target)) return 'Directory changed while awaiting confirmation. Trust it again only after checking the new folder.';
+    const prior = Array.isArray(this.settings.trustedWorkspaces) ? this.settings.trustedWorkspaces : [];
+    this.persistSettings({ trustedWorkspaces: [...prior.filter(w => !sameNativePath(typeof w === 'string' ? w : w?.path, target.path)), target] });
     const done: string[] = [];
     for (const p of providers) {
       if (p.kind === 'copilot-cli') {
-        try { done.push(addCopilotTrustedFolder(folder).changed ? 'Copilot CLI config updated' : 'Copilot CLI already trusted'); }
+        try { done.push(addCopilotTrustedFolder(target.path, undefined, target).changed ? 'Copilot CLI config updated' : 'Copilot CLI already trusted'); }
         catch (e: any) { done.push(`Copilot CLI: ${e?.message || e}`); }
       } else if (p.trustFlag) {
-        done.push(`${p.name}: will run with ${p.trustFlag}`);
+        done.push(`${p.name}: native trust approval still required if prompted`);
       }
     }
-    return `Trusted ${folder}. ${done.join('; ')}`.trim();
+    return `Local directory trusted: ${target.path}. ${done.join('; ')}`.trim();
   }
 
   public async untrustWorkspace(folder = this.currentWorkspace()): Promise<string> {
     if (!folder) return 'No workspace folder is open.';
-    this.saveSettings({ trustedWorkspaces: this.settings.trustedWorkspaces.filter(w => w.toLowerCase() !== folder.toLowerCase()) });
+    this.persistSettings({ trustedWorkspaces: (Array.isArray(this.settings.trustedWorkspaces) ? this.settings.trustedWorkspaces : []).filter(w => !sameNativePath(typeof w === 'string' ? w : w?.path, folder)) });
     let note = '';
     try { note = removeCopilotTrustedFolder(folder).changed ? ' Removed from Copilot CLI trustedFolders.' : ''; } catch { /* config unreadable */ }
     return `No longer trusting ${folder}.${note}`;
@@ -893,11 +914,14 @@ export class FleetController {
     if (pick === 'Trust this workspace') {
       const msg = await this.trustWorkspace(s.cwd, true);
       vscode.window.showInformationMessage(msg);
-      if (this.isWorkspaceTrusted(s.cwd)) await this.resumeSession(sessionId, 'restart');
+      // Local trust does not authorize bypass or an automatic retry of a native refusal.
+      vscode.window.showInformationMessage('If the provider still requires trust, open it interactively, approve its prompt, then resume manually.');
     } else if (pick === 'Open agent to fix' && provider) {
       // Starts the agent interactively in the same folder: trusting the folder / signing in happens there.
+      const target = captureNativeDirectory(s.cwd);
+      if (!target) { vscode.window.showWarningMessage('Agent working folder is not a verified native directory.'); return; }
       const exe = provider.path || findForKind(provider.kind) || provider.command.split(/\s+/)[0];
-      const term = vscode.window.createTerminal({ name: `Fix ${provider.name}`, cwd: s.cwd });
+      const term = vscode.window.createTerminal({ name: `Fix ${provider.name}`, cwd: target.path });
       term.show(false);
       term.sendText(process.platform === 'win32' && /\s/.test(exe) ? `& "${exe}"` : exe.includes(' ') ? `"${exe}"` : exe);
       vscode.window.showInformationMessage('Accept the prompt in that terminal, exit the agent, then press Resume on the session in the Orchestrator.');
