@@ -202,6 +202,7 @@ async function run() {
 
   for (const [entry, out, stub] of [
     ['fleetTests.ts', 'fleetTests.js', false],
+    ['providerCliProtocolTests.ts', 'providerCliProtocolTests.js', false],
     ['autoRouterTests.ts', 'autoRouterTests.js', false],
     ['jobIntakeTests.ts', 'jobIntakeTests.js', false],
     ['codeCandidateTests.ts', 'codeCandidateTests.js', false],
