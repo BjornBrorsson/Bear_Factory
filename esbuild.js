@@ -205,6 +205,7 @@ async function run() {
     ['codexAppServerProtocolTests.ts', 'codexAppServerProtocolTests.js', false],
     ['providerCliProtocolTests.ts', 'providerCliProtocolTests.js', false],
     ['includedQuotaPacingTests.ts', 'includedQuotaPacingTests.js', false],
+    ['includedQuotaLedgerTests.ts', 'includedQuotaLedgerTests.js', false],
     ['autoRouterTests.ts', 'autoRouterTests.js', false],
     ['jobIntakeTests.ts', 'jobIntakeTests.js', false],
     ['codeCandidateTests.ts', 'codeCandidateTests.js', false],
