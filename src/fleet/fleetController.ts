@@ -12,7 +12,7 @@ import { claim, findMessageBoard, readClaims, release } from './messageBoard';
 import { FatalInfo, LimitInfo, countPermissionDenials, detectAttention, detectFatal, detectLimit, pickFallback, stripAnsi } from './limits';
 import { appendWorkLog, changedSince, formatWorkLogEntry, gitStatusSet, summarizeOutput, writeSessionLog } from './outcome';
 import { findForKind } from './detect';
-import { addCopilotTrustedFolder, captureNativeDirectory, copilotTrusts, directoryIdentityCurrent, isTrusted, removeCopilotTrustedFolder, sameNativePath, TrustedWorkspaceRoot } from './trust';
+import { captureNativeDirectory, copilotTrustStatus, CopilotTrustStatus, directoryIdentityCurrent, isTrusted, sameNativePath, TrustedWorkspaceRoot } from './trust';
 import { CatalogIndex, CatalogStore, FusionCombo, fusionCombos, parseImportedList, providerPatches } from './catalog';
 import { JsonSpeedStore, SpeedBook } from './speed';
 import { Objective, OptimizerContext, estimateRun } from './optimizer';
@@ -710,7 +710,7 @@ export class FleetController {
    * "Trust this workspace" for every provider. Providers differ:
    *  - flag-based providers: their native trust prompt remains in force; the
    *    asynchronous terminal cannot atomically prove actual shell cwd
-   *  - Copilot CLI: the folder is added to trustedFolders in ~/.copilot/config.json
+   *  - Copilot CLI: its own trust list is inspected read-only; the owner approves natively
    *  - others: no known trust mechanism; they are listed so you know to approve their prompt once
    */
   public async trustWorkspace(folder = this.currentWorkspace(), confirm = true): Promise<string> {
@@ -720,7 +720,7 @@ export class FleetController {
     const providers = this.registry.list().filter(p => p.enabled && p.type === 'cli');
     const lines = providers.map(p => {
       if (p.trustFlag) return `${p.name}: approve its native workspace trust prompt; automatic trust bypass is disabled`;
-      if (p.kind === 'copilot-cli') return `${p.name}: adds the folder to trustedFolders in ~/.copilot/config.json`;
+      if (p.kind === 'copilot-cli') return `${p.name}: approve native workspace trust interactively; Factory does not edit its config`;
       return `${p.name}: no known trust setting (approve its prompt once if it asks)`;
     });
     if (!confirm) return 'Explicit confirmation is required to trust a directory.';
@@ -738,8 +738,7 @@ export class FleetController {
     const done: string[] = [];
     for (const p of providers) {
       if (p.kind === 'copilot-cli') {
-        try { done.push(addCopilotTrustedFolder(target.path, undefined, target).changed ? 'Copilot CLI config updated' : 'Copilot CLI already trusted'); }
-        catch (e: any) { done.push(`Copilot CLI: ${e?.message || e}`); }
+        done.push(`${p.name}: native trust approval remains separate; Copilot config untouched`);
       } else if (p.trustFlag) {
         done.push(`${p.name}: native trust approval still required if prompted`);
       }
@@ -750,15 +749,15 @@ export class FleetController {
   public async untrustWorkspace(folder = this.currentWorkspace()): Promise<string> {
     if (!folder) return 'No workspace folder is open.';
     this.persistSettings({ trustedWorkspaces: (Array.isArray(this.settings.trustedWorkspaces) ? this.settings.trustedWorkspaces : []).filter(w => !sameNativePath(typeof w === 'string' ? w : w?.path, folder)) });
-    let note = '';
-    try { note = removeCopilotTrustedFolder(folder).changed ? ' Removed from Copilot CLI trustedFolders.' : ''; } catch { /* config unreadable */ }
-    return `No longer trusting ${folder}.${note}`;
+    return `Local directory trust revoked for ${folder}. Revoke any separate Copilot trust through Copilot itself; its configuration was not changed.`;
   }
 
   /** For the UI: the open workspace and whether it is trusted. */
-  public workspaceTrust(): { folder: string; trusted: boolean; copilotTrusted: boolean } | undefined {
+  public workspaceTrust(): { folder: string; trusted: boolean; copilotTrusted: boolean; copilotTrustStatus: CopilotTrustStatus } | undefined {
     const folder = this.currentWorkspace();
-    return folder ? { folder, trusted: this.isWorkspaceTrusted(folder), copilotTrusted: copilotTrusts(folder) } : undefined;
+    if (!folder) return undefined;
+    const status = copilotTrustStatus(folder);
+    return { folder, trusted: this.isWorkspaceTrusted(folder), copilotTrusted: status === 'listed', copilotTrustStatus: status };
   }
 
   // ---------------------------------------------------------------- usage limits & needing a human

@@ -12,7 +12,7 @@ import { ProviderRegistry, createProvider, providerToAssignee, sanitizeProvider,
 import { SessionLauncher, SessionManager, Session, JsonFleetStore } from '../src/fleet/sessions';
 import { appendWorkLog, changedSince, formatWorkLogEntry, summarizeOutput } from '../src/fleet/outcome';
 import { countPermissionDenials } from '../src/fleet/limits';
-import { addCopilotTrustedFolder, removeCopilotTrustedFolder, copilotTrusts, isTrusted, captureNativeDirectory, sameNativePath, hasStableDirectoryIdentity } from '../src/fleet/trust';
+import { addCopilotTrustedFolder, removeCopilotTrustedFolder, copilotTrusts, copilotTrustStatus, isTrusted, captureNativeDirectory, sameNativePath, hasStableDirectoryIdentity } from '../src/fleet/trust';
 import { detectFatal, detectLimit, detectAttention, modelTier, requiredTier, pickFallback } from '../src/fleet/limits';
 import { modelFor, pickReviewer, planWork, priorityRank } from '../src/fleet/scheduler';
 
@@ -329,34 +329,65 @@ async function main() {
 
     fs.mkdirSync(path.join(trustHome,'.copilot'));
     const cfgFile=path.join(trustHome,'.copilot','config.json');
-    fs.writeFileSync(cfgFile,'// User settings belong in settings.json.\n// This file is managed automatically.\n'+
-      JSON.stringify({firstLaunchAt:'2026-01-01T00:00:00.000Z',trustedFolders:[workspace],recentModelIds:['kimi-k3']},null,2)+'\n');
-    const r1=addCopilotTrustedFolder(other,trustHome);
-    const txt=fs.readFileSync(cfgFile,'utf8');
-    check(r1.changed&&txt.startsWith('// User settings belong in settings.json.\n// This file is managed automatically.\n'),
-      'Copilot config: native folder is added and comment header is kept');
-    const parsed=JSON.parse(txt.split('\n').filter(l=>!l.startsWith('//')).join('\n'));
-    check(parsed.trustedFolders.length===2&&parsed.recentModelIds[0]==='kimi-k3'&&parsed.firstLaunchAt==='2026-01-01T00:00:00.000Z',
-      'other Copilot settings are untouched');
-    check(!addCopilotTrustedFolder(other,trustHome).changed&&copilotTrusts(other,trustHome),'exact native folder replay changes nothing');
+    const original='// User settings belong in settings.json.\n// This file is managed automatically.\n'+
+      JSON.stringify({firstLaunchAt:'2026-01-01T00:00:00.000Z',trustedFolders:[workspace],recentModelIds:['kimi-k3']},null,2)+'\n';
+    fs.writeFileSync(cfgFile,original,{mode:0o600});
+    const oldMode=fs.statSync(cfgFile).mode;
+    check(copilotTrustStatus(workspace,trustHome)==='listed'&&copilotTrusts(workspace,trustHome)&&
+      copilotTrustStatus(other,trustHome)==='not-listed','bounded regular Copilot config yields read-only listed/not-listed status');
     if(distinctCase){
-      check(!copilotTrusts(caseAlias,trustHome)&&addCopilotTrustedFolder(caseAlias,trustHome).changed,
-        'Copilot case-distinct native folder requires its own explicit list entry');
-      check(removeCopilotTrustedFolder(caseAlias,trustHome).changed&&copilotTrusts(workspace,trustHome),
-        'removing case-distinct folder preserves separate original entry');
+      check(copilotTrustStatus(caseAlias,trustHome)==='not-listed','Copilot case-distinct native folder does not inherit list status');
     }else if(sameNativePath(workspace,caseAlias)){
-      check(!addCopilotTrustedFolder(caseAlias,trustHome).changed&&copilotTrusts(caseAlias,trustHome),
-        'Copilot native alias of same physical identity is not duplicated');
+      check(copilotTrustStatus(caseAlias,trustHome)==='listed','verified same physical native alias has same list status');
     }else{
-      check(!copilotTrusts(caseAlias,trustHome),'unresolved POSIX case alias does not inherit Copilot status');
+      check(copilotTrustStatus(caseAlias,trustHome)!=='listed','unresolved POSIX case alias does not inherit list status');
     }
-    let rejected=false;try{addCopilotTrustedFolder(rootLink,trustHome);}catch{rejected=true;}
-    check(rejected,'Copilot symlink alias cannot be added through automatic local trust action');
-    check(removeCopilotTrustedFolder(other,trustHome).changed&&!copilotTrusts(other,trustHome)&&copilotTrusts(workspace,trustHome),
-      'removing only removes that native directory');
-    fs.writeFileSync(cfgFile,'{ not json');
-    let threw=false;try{addCopilotTrustedFolder(other,trustHome);}catch{threw=true;}
-    check(threw&&fs.readFileSync(cfgFile,'utf8')==='{ not json','unreadable Copilot config is never overwritten');
+    const rejectEdit=(fn:()=>unknown)=>{try{fn();return false;}catch(e){return String(e).includes('Automatic Copilot configuration writes are disabled');}};
+    check(rejectEdit(()=>addCopilotTrustedFolder(other,trustHome))&&rejectEdit(()=>removeCopilotTrustedFolder(workspace,trustHome))&&
+      fs.readFileSync(cfgFile,'utf8')===original&&fs.statSync(cfgFile).mode===oldMode,
+      'legacy add/remove fail closed; existing config bytes/comments/mode unchanged');
+    check(!fs.existsSync(cfgFile+'.tmp'),'read-only workflow never creates predictable temp file');
+
+    // An attacker-controlled old predictable temp name must not be followed or
+    // truncated. POSIX uses symlinks; Windows uses an actual hardlink alias.
+    const sentinel=path.join(trustHome,'sentinel.json'),sentinelBytes='{"trustedFolders":[],"sentinel":true}';
+    fs.writeFileSync(sentinel,sentinelBytes,{mode:0o600});
+    const aliasFile=(target:string,alias:string)=>process.platform==='win32'?fs.linkSync(target,alias):fs.symlinkSync(target,alias,'file');
+    aliasFile(sentinel,cfgFile+'.tmp');
+    check(rejectEdit(()=>addCopilotTrustedFolder(other,trustHome))&&rejectEdit(()=>removeCopilotTrustedFolder(workspace,trustHome))&&
+      fs.readFileSync(sentinel,'utf8')===sentinelBytes&&fs.readFileSync(cfgFile,'utf8')===original&&fs.existsSync(cfgFile+'.tmp'),
+      'preexisting predictable temp alias and its target are untouched');
+    fs.unlinkSync(cfgFile+'.tmp');
+
+    const changed='// Copilot wrote a newer file\n'+JSON.stringify({trustedFolders:[other],newer:true});
+    fs.writeFileSync(cfgFile,changed,{mode:0o600});
+    check(copilotTrustStatus(other,trustHome)==='listed'&&copilotTrustStatus(workspace,trustHome)==='not-listed'&&
+      rejectEdit(()=>addCopilotTrustedFolder(workspace,trustHome))&&rejectEdit(()=>removeCopilotTrustedFolder(other,trustHome))&&
+      fs.readFileSync(cfgFile,'utf8')===changed&&fs.statSync(cfgFile).mode===oldMode,
+      'changed Copilot preimage is observed read-only and never overwritten');
+    fs.renameSync(cfgFile,cfgFile+'.saved');
+    check(copilotTrustStatus(workspace,trustHome)==='unavailable'&&rejectEdit(()=>addCopilotTrustedFolder(workspace,trustHome))&&
+      !fs.existsSync(cfgFile),'missing config stays missing; no automatic creation');
+    aliasFile(sentinel,cfgFile);
+    check(copilotTrustStatus(workspace,trustHome)==='unavailable'&&rejectEdit(()=>addCopilotTrustedFolder(workspace,trustHome))&&
+      rejectEdit(()=>removeCopilotTrustedFolder(other,trustHome))&&fs.readFileSync(sentinel,'utf8')===sentinelBytes,
+      'config symlink/hardlink identity is refused and external fixture target unchanged');
+    fs.unlinkSync(cfgFile);fs.renameSync(cfgFile+'.saved',cfgFile);
+    fs.writeFileSync(cfgFile,'x'.repeat(256*1024+1),{mode:0o600});
+    check(copilotTrustStatus(workspace,trustHome)==='unavailable','oversized config is unavailable, not an empty trust list');
+    fs.writeFileSync(cfgFile,'{ not json',{mode:0o600});
+    check(copilotTrustStatus(workspace,trustHome)==='unavailable'&&rejectEdit(()=>addCopilotTrustedFolder(other,trustHome))&&
+      fs.readFileSync(cfgFile,'utf8')==='{ not json','malformed config unavailable and never overwritten');
+    if(process.platform!=='win32'){
+      fs.writeFileSync(cfgFile,original,{mode:0o600});fs.chmodSync(cfgFile,0o666);
+      check(copilotTrustStatus(workspace,trustHome)==='unavailable','group/world-writable config is refused');
+      fs.chmodSync(cfgFile,0o600);
+    }
+    const configDir=path.dirname(cfgFile),moved=configDir+'-old';
+    fs.renameSync(configDir,moved);fs.symlinkSync(moved,configDir,process.platform==='win32'?'junction':'dir');
+    check(copilotTrustStatus(workspace,trustHome)==='unavailable'&&rejectEdit(()=>addCopilotTrustedFolder(workspace,trustHome)),
+      'config directory symlink/junction is not followed');
+    fs.rmSync(configDir,{force:true});fs.renameSync(moved,configDir);
 
     const flag='--respect-workspace-trust false';
     const assigneeFor=(cwd:string):Assignee=>({id:'devin',name:'Devin',type:'agent',
@@ -388,7 +419,7 @@ async function main() {
     check(!isTrusted([approved],workspace)&&!isTrusted([approved],child),'replacement directory does not inherit durable trust identity');
     check(!trustedCmd||!AgentRunner.launchDirectoryCurrent(trustedCmd),'queued launch is rejected after cwd replacement');
     let changedRejected=false;try{addCopilotTrustedFolder(workspace,trustHome,approved);}catch{changedRejected=true;}
-    check(changedRejected,'explicit Copilot edit rejects directory identity changed after approval');
+    check(changedRejected,'legacy Copilot config edit remains disabled after directory replacement');
   } finally { fs.rmSync(trustHome,{recursive:true,force:true}); }
 
   console.log('\n--- unattended permissions, outcomes and Work Log ---');

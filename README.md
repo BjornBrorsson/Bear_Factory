@@ -131,9 +131,14 @@ This does not validate arbitrary user-configured shell command templates or
 provide a race-free sandbox; terminal execution needs a separate verified process
 boundary before any future automatic trust-bypass feature could be considered.
 
-The explicit Copilot trust action can add/remove a verified native folder in
-Copilot's own trust list, after owner confirmation; its path-based trust
-semantics are controlled by Copilot itself. Factory local identity status is
+Copilot's own workspace-trust list is inspected read-only, with bounded regular
+file, non-symlink path/identity and stable-preimage checks; its status is listed,
+not listed, or unavailable, never authorization. Factory does not automatically
+edit Copilot's configuration, even when local trust is explicitly approved or
+revoked: portable filesystem rename cannot guarantee a compare-and-swap against
+an independent Copilot writer. The former add/remove helpers fail closed without
+creating a temp file or modifying an existing file. Approve or revoke Copilot
+trust through Copilot's own native workflow. Factory local identity status is
 separate. A generic settings save cannot grant workspace trust.
 
 ## Development and safety

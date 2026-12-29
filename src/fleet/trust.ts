@@ -113,58 +113,80 @@ export function isTrusted(trustedRoots: readonly unknown[], cwd: string): boolea
   });
 }
 
-interface CopilotConfig { header: string; json: any; file: string }
+export type CopilotTrustStatus = 'listed' | 'not-listed' | 'unavailable';
+const MAX_CONFIG_BYTES = 256 * 1024;
 
-/** ~/.copilot/config.json starts with "//" comment lines followed by JSON: keep the comments when rewriting. */
-function readCopilotConfig(home: string): CopilotConfig {
-  const file = path.join(home, '.copilot', 'config.json');
-  let text = '';
-  try { text = fs.readFileSync(file, 'utf8'); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  const lines = text.split(/\r?\n/);
-  const header: string[] = [];
-  while (lines.length && /^\s*\/\//.test(lines[0])) header.push(lines.shift()!);
-  let json: any = {};
-  try { json = JSON.parse(lines.join('\n') || '{}'); } catch { throw new Error('Could not parse Copilot configuration; not changing it.'); }
-  return { header: header.join('\n'), json, file };
+function protectedRegular(stat: fs.BigIntStats): boolean {
+  return stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1n && stat.size > 0n &&
+    stat.size <= BigInt(MAX_CONFIG_BYTES) && hasStableDirectoryIdentity(stat) &&
+    (process.platform === 'win32' || (stat.mode & 0o022n) === 0n &&
+      typeof process.getuid === 'function' && stat.uid === BigInt(process.getuid()));
 }
 
-function writeCopilotConfig(c: CopilotConfig): void {
-  fs.mkdirSync(path.dirname(c.file), { recursive: true });
-  const body = JSON.stringify(c.json, null, 2);
-  const tmp = c.file + '.tmp';
-  fs.writeFileSync(tmp, (c.header ? c.header + '\n' : '') + body + '\n', 'utf8');
-  fs.renameSync(tmp, c.file);
+function samePreimage(a: fs.BigIntStats,b: fs.BigIntStats): boolean {
+  return protectedRegular(a) && protectedRegular(b) && a.dev === b.dev && a.ino === b.ino &&
+    a.birthtimeNs === b.birthtimeNs && a.uid === b.uid && a.mode === b.mode &&
+    a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
 }
 
-/** Explicit Copilot CLI trust-list edit for a verified native folder only.
- * Copilot owns its own path-based trust semantics; this is not Factory's grant. */
-export function addCopilotTrustedFolder(folder: string, home: string = os.homedir(), expected?: TrustedWorkspaceRoot): { changed: boolean; file: string } {
-  const target = captureNativeDirectory(folder);
-  if (!target || expected && !equalIdentity(target, expected)) throw new Error('Cannot trust an unverified or changed native directory.');
-  const c = readCopilotConfig(home);
-  const list: unknown[] = Array.isArray(c.json.trustedFolders) ? c.json.trustedFolders : [];
-  if (list.some(f => sameNativePath(f, target.path))) return { changed: false, file: c.file };
-  if (!directoryIdentityCurrent(target)) throw new Error('Trusted directory changed; confirmation required again.');
-  c.json.trustedFolders = [...list, target.path];
-  writeCopilotConfig(c);
-  return { changed: true, file: c.file };
-}
-
-export function removeCopilotTrustedFolder(folder: string, home: string = os.homedir()): { changed: boolean; file: string } {
-  const c = readCopilotConfig(home);
-  const list: unknown[] = Array.isArray(c.json.trustedFolders) ? c.json.trustedFolders : [];
-  const next = list.filter(f => !sameNativePath(f, folder));
-  if (next.length === list.length) return { changed: false, file: c.file };
-  c.json.trustedFolders = next;
-  writeCopilotConfig(c);
-  return { changed: true, file: c.file };
-}
-
-export function copilotTrusts(folder: string, home: string = os.homedir()): boolean {
+/** Read-only, bounded inspection of Copilot's own trust list. Do not follow a
+ * config/directory symlink or consume a changed preimage. Missing, unreadable,
+ * unsupported or malformed data is unavailable, not a verified empty list.
+ * This is display evidence only; it is not provider authorization. */
+function readCopilotFolders(home: string): string[] {
+  const parent = captureNativeDirectory(home);
+  if (!parent) throw Error('Unverified config home');
+  const dir = captureNativeDirectory(path.join(parent.path,'.copilot'));
+  if (!dir) throw Error('Unverified config directory');
+  const dirStat = fs.lstatSync(dir.path,{bigint:true});
+  if (process.platform !== 'win32' && ((dirStat.mode & 0o022n) !== 0n ||
+      typeof process.getuid !== 'function' || dirStat.uid !== BigInt(process.getuid()))) throw Error('Unprotected config directory');
+  const file=path.join(dir.path,'config.json'),before=fs.lstatSync(file,{bigint:true});
+  if (!protectedRegular(before)) throw Error('Unprotected config record');
+  // O_NOFOLLOW is supported on POSIX. Where unavailable, verify the open
+  // descriptor against the lstat preimage before reading a single byte.
+  const nofollow=process.platform!=='win32'&&typeof fs.constants.O_NOFOLLOW==='number'?fs.constants.O_NOFOLLOW:0;
+  const fd=fs.openSync(file,fs.constants.O_RDONLY|nofollow);
   try {
-    if (!captureNativeDirectory(folder)) return false;
-    const c = readCopilotConfig(home);
-    return Array.isArray(c.json.trustedFolders) && c.json.trustedFolders.some((f: unknown) => sameNativePath(f, folder));
-  } catch { return false; }
+    const opened=fs.fstatSync(fd,{bigint:true});
+    if(!samePreimage(before,opened))throw Error('Config identity changed before read');
+    const data=Buffer.alloc(Number(before.size)+1);let n=0;
+    while(n<data.length){const got=fs.readSync(fd,data,n,data.length-n,null);if(!got)break;n+=got;}
+    if(n!==Number(before.size)||!samePreimage(opened,fs.fstatSync(fd,{bigint:true}))||
+      !samePreimage(opened,fs.lstatSync(file,{bigint:true}))||!directoryIdentityCurrent(parent)||
+      !directoryIdentityCurrent(dir))throw Error('Config preimage changed during read');
+    const text=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(data.subarray(0,n));
+    const lines=text.split(/\r?\n/);
+    while(lines.length&&/^\s*\/\//.test(lines[0]))lines.shift();
+    const parsed:unknown=JSON.parse(lines.join('\n'));
+    if(!parsed||typeof parsed!=='object'||Array.isArray(parsed))throw Error('Invalid config');
+    const folders=(parsed as {trustedFolders?:unknown}).trustedFolders;
+    if(folders===undefined)return [];
+    if(!Array.isArray(folders)||folders.length>1000||folders.some(f=>typeof f!=='string'||f.length>4096))
+      throw Error('Invalid trust list');
+    return folders as string[];
+  }finally{fs.closeSync(fd);}
+}
+
+export function copilotTrustStatus(folder: string, home: string = os.homedir()): CopilotTrustStatus {
+  try {
+    if(!captureNativeDirectory(folder))return 'unavailable';
+    return readCopilotFolders(home).some(f=>sameNativePath(f,folder))?'listed':'not-listed';
+  }catch{return 'unavailable';}
+}
+
+/** Compatibility status only: false includes unavailable. Prefer the explicit status. */
+export function copilotTrusts(folder: string, home: string = os.homedir()): boolean {
+  return copilotTrustStatus(folder,home)==='listed';
+}
+
+/** Legacy mutator entry points fail closed. Copilot is another writer and Node's
+ * portable filesystem API cannot atomically compare-and-replace its preimage.
+ * No temp file, rename, config creation or mutation is attempted. */
+export function addCopilotTrustedFolder(_folder: string, _home: string = os.homedir(), _expected?: TrustedWorkspaceRoot): never {
+  throw Error('Automatic Copilot configuration writes are disabled. Use Copilot native interactive workspace trust.');
+}
+
+export function removeCopilotTrustedFolder(_folder: string, _home: string = os.homedir()): never {
+  throw Error('Automatic Copilot configuration writes are disabled. Revoke trust through Copilot itself.');
 }
