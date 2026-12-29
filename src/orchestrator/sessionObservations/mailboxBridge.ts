@@ -9,14 +9,26 @@ import {parseSessionObservations,validSessionPublisherUid,SessionObservationSnap
 export interface ObservationMailboxAdapter {
  repository(repository:string,signal:AbortSignal):Promise<unknown>;
  branch(repository:string,branch:string,signal:AbortSignal):Promise<unknown>;
+ /** Independently read the exact commit object/root tree and traverse each
+  * direct tree entry. Contents GET alone may dereference a symlink. */
+ treeEntry(repository:string,repositoryId:number,filePath:string,commitRef:string,signal:AbortSignal):Promise<unknown>;
+ /** Independently prove publisher-specific ACL/history or signature with a
+  * configured trust anchor, never from untrusted snapshot JSON. */
+ publisherProvenance(request:Readonly<PublisherProvenanceRequest>,signal:AbortSignal):Promise<unknown>;
  /** Bind the response to the actual authenticated request at the immutable
   * commit ref. repositoryId/repository/ref are adapter-verified request context,
   * not fields read from the untrusted file body. contents is the API response. */
  file(repository:string,repositoryId:number,filePath:string,commitRef:string,signal:AbortSignal):Promise<unknown>;
 }
+export type PublisherProvenanceMethod='protected-publisher-branch'|'signed-snapshot';
+export interface PublisherProvenanceRequest {
+ repositoryId:number;repository:string;branch:string;ref:string;path:string;blobSha:string;contentSha256:string;
+ method:PublisherProvenanceMethod;authorityRef:string;
+}
 export interface ObservationMailboxConfig {
  repository:string; repositoryId:number; defaultBranch:string; mailboxPath:string;
- outputFile:string; publisherUid:number; excludedRoots:readonly string[];
+ outputFile:string; publisherUid:number; readerGid:number; excludedRoots:readonly string[];
+ publisherProvenanceMethod:PublisherProvenanceMethod; publisherAuthorityRef:string;
 }
 export type ObservationMailboxResult =
  | {state:'published'|'unchanged';capturedAt:string;stale:boolean;rowCount:number}
@@ -57,12 +69,13 @@ function safeRef(value:unknown):value is string{
  value.split('/').every(part=>SAFE_PART.test(part)&&!part.endsWith('.lock')&&!part.endsWith('.'));
 }
 function safeMailboxPath(value:unknown):value is string{
- return typeof value==='string'&&value.length<=240&&value.endsWith('.json')&&value.split('/').every(part=>SAFE_PART.test(part)&&!part.includes('..'));
+ return typeof value==='string'&&value.length<=240&&value.endsWith('.json')&&value.split('/').length<=8&&value.split('/').every(part=>SAFE_PART.test(part)&&!part.includes('..'));
 }
 function config(input:unknown):ObservationMailboxConfig{
- const c=exact(input,['repository','repositoryId','defaultBranch','mailboxPath','outputFile','publisherUid','excludedRoots']);
+ const c=exact(input,['repository','repositoryId','defaultBranch','mailboxPath','outputFile','publisherUid','readerGid','excludedRoots','publisherProvenanceMethod','publisherAuthorityRef']);
  if(process.platform!=='linux'||typeof process.getuid!=='function'||!fs.constants.O_NOFOLLOW||!fs.constants.O_DIRECTORY||
- !validSessionPublisherUid(c.publisherUid)||c.publisherUid!==process.getuid()||
+ !validSessionPublisherUid(c.publisherUid)||c.publisherUid!==process.getuid()||!validSessionPublisherUid(c.readerGid)||
+ (c.publisherProvenanceMethod!=='protected-publisher-branch'&&c.publisherProvenanceMethod!=='signed-snapshot')||!gitId(c.publisherAuthorityRef)||c.publisherAuthorityRef.length!==64||
  typeof c.repository!=='string'||c.repository.length>180||c.repository.split('/').length!==2||!c.repository.split('/').every(part=>SAFE_PART.test(part)&&!part.includes('..'))||
  !positive(c.repositoryId)||!safeRef(c.defaultBranch)||!safeMailboxPath(c.mailboxPath)||!absolute(c.outputFile)||
  !safeMailboxPath(path.basename(c.outputFile))||!Array.isArray(c.excludedRoots)||c.excludedRoots.length>100||!c.excludedRoots.every(absolute))throw Error('Invalid protected mailbox configuration');
@@ -71,7 +84,8 @@ function config(input:unknown):ObservationMailboxConfig{
  // repository, credential/snapshot directory, or public web root.
  if(c.excludedRoots.some(root=>!canonicalExistingAncestors(root)||inside(root,parent)||inside(parent,root)))throw Error('Overlapping mailbox output');
  return {repository:c.repository,repositoryId:c.repositoryId,defaultBranch:c.defaultBranch,mailboxPath:c.mailboxPath,
- outputFile:c.outputFile,publisherUid:c.publisherUid,excludedRoots:[...c.excludedRoots]};
+ outputFile:c.outputFile,publisherUid:c.publisherUid,readerGid:c.readerGid,excludedRoots:[...c.excludedRoots],
+ publisherProvenanceMethod:c.publisherProvenanceMethod,publisherAuthorityRef:c.publisherAuthorityRef};
 }
 function nowCheck(now:number):number{
  if(!Number.isSafeInteger(now)||now<0||now>253402300799999)throw Error('Invalid trusted clock');
@@ -89,16 +103,36 @@ function checkRepository(raw:unknown,c:ObservationMailboxConfig):void{
  const r=record(raw);
  if(r.id!==c.repositoryId||r.full_name!==c.repository||r.private!==true||r.visibility!=='private'||r.default_branch!==c.defaultBranch||r.archived!==false||r.disabled!==false)throw Error('Mailbox identity mismatch');
 }
-function branchHead(raw:unknown,c:ObservationMailboxConfig):string{
- const b=record(raw),commit=record(b.commit);
- if(b.name!==c.defaultBranch||!gitId(commit.sha))throw Error('Mailbox branch mismatch');
- return commit.sha;
+function branchIdentity(raw:unknown,c:ObservationMailboxConfig):{head:string;rootTreeSha:string}{
+ const b=record(raw),commit=record(b.commit),tree=record(record(commit.commit).tree);
+ if(b.name!==c.defaultBranch||!gitId(commit.sha)||!gitId(tree.sha)||tree.sha.length!==commit.sha.length)throw Error('Mailbox branch mismatch');
+ return {head:commit.sha,rootTreeSha:tree.sha};
 }
-function blobBytes(raw:unknown,c:ObservationMailboxConfig,head:string):Buffer{
+function treeBlob(raw:unknown,c:ObservationMailboxConfig,head:string,expectedRootTree:string):string{
+ const proof=exact(raw,['repositoryId','repository','ref','path','rootTreeSha','entries']);
+ if(proof.repositoryId!==c.repositoryId||proof.repository!==c.repository||proof.ref!==head||proof.path!==c.mailboxPath||
+ !gitId(proof.rootTreeSha)||proof.rootTreeSha!==expectedRootTree||!Array.isArray(proof.entries))throw Error('Invalid immutable tree proof');
+ const parts=c.mailboxPath.split('/');
+ if(proof.entries.length!==parts.length)throw Error('Missing or ambiguous tree path');
+ let leaf='';
+ for(let i=0;i<parts.length;i++){
+  const entry=exact(proof.entries[i],['path','mode','type','sha']);
+  const expected=parts.slice(0,i+1).join('/'),last=i===parts.length-1;
+  if(entry.path!==expected||entry.type!==(last?'blob':'tree')||entry.mode!==(last?'100644':'040000')||
+   !gitId(entry.sha)||entry.sha.length!==head.length)throw Error('Unsafe or ambiguous immutable tree entry');
+  if(last)leaf=entry.sha;
+ }
+ return leaf;
+}
+function provePublisher(raw:unknown,expected:PublisherProvenanceRequest):void{
+ const p=exact(raw,[...Object.keys(expected),'verified']);
+ if(p.verified!==true||Object.entries(expected).some(([key,value])=>p[key]!==value))throw Error('Independent publisher proof unavailable');
+}
+function blobBytes(raw:unknown,c:ObservationMailboxConfig,head:string,expectedBlob:string):Buffer{
  const binding=exact(raw,['repositoryId','repository','ref','contents']);
  if(binding.repositoryId!==c.repositoryId||binding.repository!==c.repository||binding.ref!==head)throw Error('Mailbox read was not bound to exact revision');
  const f=record(binding.contents);
- if(f.type!=='file'||f.path!==c.mailboxPath||f.name!==path.posix.basename(c.mailboxPath)||!gitId(f.sha)||f.sha.length!==head.length||
+ if(f.type!=='file'||f.path!==c.mailboxPath||f.name!==path.posix.basename(c.mailboxPath)||!gitId(f.sha)||f.sha.length!==head.length||f.sha!==expectedBlob||
  f.encoding!=='base64'||!positive(f.size)||f.size>MAX_BYTES||typeof f.content!=='string'||f.content.length>MAX_BYTES*2)throw Error('Invalid mailbox blob metadata');
  const compact=f.content.replace(/[\r\n]/g,'');
  if(!/^[A-Za-z0-9+/]+={0,2}$/.test(compact))throw Error('Invalid mailbox base64');
@@ -195,13 +229,17 @@ function parentProtection(c:ObservationMailboxConfig):fs.Stats{
  for(const dir of dirs){
   const s=fs.lstatSync(dir);
   if(!s.isDirectory()||s.isSymbolicLink()||(s.mode&0o022)!==0||(s.uid!==0&&s.uid!==c.publisherUid))throw Error('Unsafe observation ancestry');
-  if(dir===parent){if(s.uid!==c.publisherUid||(s.mode&0o007)!==0)throw Error('Unsafe publisher directory');leaf=s;}
+  // The separately configured dashboard reader group must be able to
+  // traverse every ancestor. Actual service membership/ACLs are a separate
+  // deployment test, never inferred from a UID or mode alone.
+  if((s.mode&0o001)===0&&(s.gid!==c.readerGid||(s.mode&0o010)===0))throw Error('Observation reader cannot traverse ancestry');
+  if(dir===parent){if(s.uid!==c.publisherUid||s.gid!==c.readerGid||(s.mode&0o7777)!==0o750)throw Error('Unsafe publisher directory');leaf=s;}
  }
  if(!leaf)throw Error('Missing observation directory');
  return leaf;
 }
 function protectedFile(s:fs.Stats,c:ObservationMailboxConfig,gid:number):boolean{
- return s.isFile()&&!s.isSymbolicLink()&&s.nlink===1&&s.uid===c.publisherUid&&s.gid===gid&&(s.mode&0o027)===0&&s.size>=1&&s.size<=MAX_BYTES;
+ return s.isFile()&&!s.isSymbolicLink()&&s.nlink===1&&s.uid===c.publisherUid&&s.gid===gid&&gid===c.readerGid&&(s.mode&0o7777)===0o640&&s.size>=1&&s.size<=MAX_BYTES;
 }
 function lstatIfPresent(file:string):fs.Stats|undefined{
  try{return fs.lstatSync(file);}catch(e){if(missing(e))return undefined;throw e;}
@@ -278,17 +316,24 @@ export async function publishObservationMailboxOnce(input:unknown,api:Observatio
  let c:ObservationMailboxConfig;
  try{
   c=config(input);
-  if(!api||typeof api.repository!=='function'||typeof api.branch!=='function'||typeof api.file!=='function'||typeof clock!=='function')throw Error('No scoped reader');
+  if(!api||typeof api.repository!=='function'||typeof api.branch!=='function'||typeof api.treeEntry!=='function'||typeof api.file!=='function'||typeof api.publisherProvenance!=='function'||typeof clock!=='function')throw Error('No scoped reader');
   parentProtection(c);
  }catch{return {state:'refused',reason:'invalid-configuration'};}
  let data:Buffer,next:Validated,now:number;
  try{
   checkRepository(await bounded(signal=>api.repository(c.repository,signal)),c);
-  const head=branchHead(await bounded(signal=>api.branch(c.repository,c.defaultBranch,signal)),c);
-  data=blobBytes(await bounded(signal=>api.file(c.repository,c.repositoryId,c.mailboxPath,head,signal)),c,head);
+  const {head,rootTreeSha}=branchIdentity(await bounded(signal=>api.branch(c.repository,c.defaultBranch,signal)),c);
+  const blob=treeBlob(await bounded(signal=>api.treeEntry(c.repository,c.repositoryId,c.mailboxPath,head,signal)),c,head,rootTreeSha);
+  data=blobBytes(await bounded(signal=>api.file(c.repository,c.repositoryId,c.mailboxPath,head,signal)),c,head,blob);
+  const publisher:PublisherProvenanceRequest={repositoryId:c.repositoryId,repository:c.repository,branch:c.defaultBranch,ref:head,path:c.mailboxPath,blobSha:blob,
+   contentSha256:createHash('sha256').update(data).digest('hex'),method:c.publisherProvenanceMethod,authorityRef:c.publisherAuthorityRef};
+  // Give the adapter an immutable copy, not the expected object it will be
+  // compared with. Response fields cannot establish their own trust anchor.
+  provePublisher(await bounded(signal=>api.publisherProvenance(Object.freeze({...publisher}),signal)),publisher);
   // A mutable ref, rename, or visibility change during intake is not accepted.
   checkRepository(await bounded(signal=>api.repository(c.repository,signal)),c);
-  if(branchHead(await bounded(signal=>api.branch(c.repository,c.defaultBranch,signal)),c)!==head)throw Error('Mailbox branch changed');
+  const recheck=branchIdentity(await bounded(signal=>api.branch(c.repository,c.defaultBranch,signal)),c);
+  if(recheck.head!==head||recheck.rootTreeSha!==rootTreeSha)throw Error('Mailbox branch changed');
   now=nowCheck(clock());next=validated(data,now);
  }catch{return {state:'refused',reason:'mailbox-unavailable-or-invalid'};}
  try{
