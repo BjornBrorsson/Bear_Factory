@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { planIncludedQuotaPacing } from '../src/orchestrator/policy/includedQuotaPacing';
+import { planIncludedQuotaPacing, quotaObservationEvidenceDigest, measuredWorkEvidenceDigest } from '../src/orchestrator/policy/includedQuotaPacing';
 
 const NOW=2_000_000_000_000,MIN=60_000,DAY=1440*MIN,WEEK=7*DAY;
 const scope={providerId:'fixture-provider',accountRef:'fixture-account',
@@ -14,7 +14,7 @@ function fixture(){
   const observation=windows.map(w=>({id:w.id,durationMins:w.durationMins,
     usedPercent:w.id==='weekly'?70:40,resetSource:'provider-reported',
     resetAtMs:resetBy[w.id as keyof typeof resetBy]}));
-  return {
+  const f={
     nowMs:NOW,workAvailable:true,workId:'bounded-job',boundedWorkClass:'small-verified-regression',
     policy:{enabled:true,scope:{...scope},completeWindowSetVerified:true,
       weeklyTargetPercent:92,initialBurstPercent:10,resetGuardMs:MIN,windows},
@@ -26,16 +26,23 @@ function fixture(){
     reservation:{scope:{...scope},workId:'bounded-job',boundedWorkClass:'small-verified-regression',
       reservationId:'fixture-reservation',observedAtMs:NOW,expiresAtMs:NOW+6*MIN,
       quotaObservedAtMs:NOW,estimateMeasuredAtMs:NOW-DAY,maxRuntimeMs:5*MIN,
+      quotaEvidenceDigest:'',estimateEvidenceDigest:'',
       atomicLeaseSnapshotVerified:true,terminalHoldAndRenewVerified:true,
       windows:observation.map(w=>({id:w.id,resetAtMs:w.resetAtMs,otherHeldPercent:1,leasedRequestedPercent:2}))},
     proof:{ownerAuthorized:true,includedSubscriptionVerified:true,extraSpendDisabledVerified:true,
       noPaidFallbackVerified:true,scopedIsolatedRunnerVerified:true},
   };
+  bind(f);return f;
 }
 type F=ReturnType<typeof fixture>;
+function bind(f:F):void {
+  f.reservation.quotaEvidenceDigest=quotaObservationEvidenceDigest(f.observation);
+  f.reservation.estimateEvidenceDigest=measuredWorkEvidenceDigest(f.estimate);
+}
 function reset(f:F,key:string,value:number){
   f.observation.windows.find(w=>w.id===key)!.resetAtMs=value;
   f.reservation.windows.find(w=>w.id===key)!.resetAtMs=value;
+  bind(f);
 }
 function block(f:unknown,reason='invalid-or-unverified-evidence'){
   const r=planIncludedQuotaPacing(f);
@@ -52,14 +59,14 @@ assert.equal(p.windows.find(w=>w.kind==='weekly')?.projectedCommittedPercent,73)
 assert.ok(p.windows.find(w=>w.kind==='weekly')!.pacedCeilingPercent!>80);
 
 const early=fixture();reset(early,'weekly',NOW+WEEK-MIN);
-early.observation.windows[0].usedPercent=20;
+early.observation.windows[0].usedPercent=20;bind(early);
 const pace=planIncludedQuotaPacing(early);
 assert.equal(pace.decision,'defer-for-pace');
 assert.equal(pace.hardEligibleForPlanning,true,'Weekly pacing is soft, not hard denial');
 assert.equal(pace.dispatchable,false);
 assert.ok(pace.windows[0].pacedCeilingPercent!<11);
 const late=fixture();reset(late,'weekly',NOW+10*MIN);
-late.observation.windows[0].usedPercent=89;late.reservation.windows[0].otherHeldPercent=0;
+late.observation.windows[0].usedPercent=89;late.reservation.windows[0].otherHeldPercent=0;bind(late);
 assert.equal(planIncludedQuotaPacing(late).decision,'candidate');
 assert.ok(planIncludedQuotaPacing(late).windows[0].pacedCeilingPercent!>91);
 
@@ -69,22 +76,22 @@ assert.deepEqual(planIncludedQuotaPacing(noWork),{decision:'no-work',dispatchabl
 assert.equal(planIncludedQuotaPacing({workAvailable:false}).decision,'no-work');
 
 for(const k of ['daily','short']){
-  const f=fixture();f.observation.windows.find(w=>w.id===k)!.usedPercent=89;
+  const f=fixture();f.observation.windows.find(w=>w.id===k)!.usedPercent=89;bind(f);
   block(f,'hard-ceiling-exceeded');
 }
-const nearCap=fixture();nearCap.observation.windows[0].usedPercent=89;
+const nearCap=fixture();nearCap.observation.windows[0].usedPercent=89;bind(nearCap);
 assert.equal(planIncludedQuotaPacing(nearCap).windows[0].hardHeadroomPercent,0);
 assert.equal(planIncludedQuotaPacing(nearCap).hardEligibleForPlanning,true);
-nearCap.observation.windows[0].usedPercent=89.01;
+nearCap.observation.windows[0].usedPercent=89.01;bind(nearCap);
 block(nearCap,'hard-ceiling-exceeded');
 const otherLease=fixture();otherLease.observation.windows[0].usedPercent=86;
-otherLease.reservation.windows[0].otherHeldPercent=5;
+otherLease.reservation.windows[0].otherHeldPercent=5;bind(otherLease);
 block(otherLease,'hard-ceiling-exceeded');
 // Enumerate the full observed percent scale: arithmetic never permits a
 // candidate whose projected commitment plus independently held margins > 95.
 // This proves the plan bound only, not a provider-enforced execution cap.
 for(let used=0;used<=100;used++){
-  const f=fixture();f.observation.windows[0].usedPercent=used;
+  const f=fixture();f.observation.windows[0].usedPercent=used;bind(f);
   const r=planIncludedQuotaPacing(f);
   if(r.hardEligibleForPlanning){
     assert.ok(r.windows.every(w=>w.projectedCommittedPercent+w.reservedHeadroomPercent<=w.hardCeilingPercent));
@@ -98,11 +105,37 @@ block(close,'reset-too-close');
 const expired=fixture();reset(expired,'short',NOW);block(expired);
 const rollover=fixture();rollover.observation.windows[2].resetAtMs=NOW+3*60*MIN;
 block(rollover,'invalid-or-unverified-evidence');
-rollover.reservation.windows[2].resetAtMs=rollover.observation.windows[2].resetAtMs;
+rollover.reservation.windows[2].resetAtMs=rollover.observation.windows[2].resetAtMs;bind(rollover);
 assert.equal(planIncludedQuotaPacing(rollover).decision,'candidate');
 const earlier=fixture();earlier.policy.windows[1].hardCeilingPercent=95;
-earlier.observation.windows[1].usedPercent=94;
+earlier.observation.windows[1].usedPercent=94;bind(earlier);
 block(earlier,'hard-ceiling-exceeded');
+
+// The same timestamp does not authorize mutated snapshot/measurement values.
+const changedQuota=fixture();changedQuota.observation.windows[0].usedPercent=71;
+block(changedQuota);bind(changedQuota);assert.equal(planIncludedQuotaPacing(changedQuota).decision,'candidate');
+const changedEstimate=fixture();changedEstimate.estimate.windows[0].sampleCount=4;
+block(changedEstimate);bind(changedEstimate);assert.equal(planIncludedQuotaPacing(changedEstimate).decision,'candidate');
+const changedBound=fixture();changedBound.estimate.windows[0].upperBoundPercent=3;
+changedBound.reservation.windows[0].leasedRequestedPercent=3;block(changedBound);
+bind(changedBound);assert.equal(planIncludedQuotaPacing(changedBound).decision,'candidate');
+const inconsistentChronology=fixture();
+inconsistentChronology.observation.observedAtMs=NOW-2;
+inconsistentChronology.reservation.quotaObservedAtMs=NOW-2;
+inconsistentChronology.reservation.observedAtMs=NOW-1;
+inconsistentChronology.estimate.measuredAtMs=NOW;
+inconsistentChronology.reservation.estimateMeasuredAtMs=NOW;
+bind(inconsistentChronology);block(inconsistentChronology);
+inconsistentChronology.reservation.observedAtMs=NOW;
+assert.equal(planIncludedQuotaPacing(inconsistentChronology).decision,'candidate');
+const reordered=fixture();reordered.observation.windows.reverse();reordered.estimate.windows.reverse();
+assert.deepEqual(planIncludedQuotaPacing(reordered),planIncludedQuotaPacing(fixture()),'Logical digest ignores window row ordering only');
+const contradictory=fixture();(contradictory.observation.windows[0] as unknown as {availablePercent:number}).availablePercent=90;
+bind(contradictory);block(contradictory);
+const weakMeasurement=fixture();weakMeasurement.estimate.windows[0].maxObservedPercent=3;
+bind(weakMeasurement);block(weakMeasurement);
+const unknownDigest=fixture();unknownDigest.reservation.quotaEvidenceDigest='unknown';block(unknownDigest);
+const swappedDigest=fixture();swappedDigest.reservation.quotaEvidenceDigest=swappedDigest.reservation.estimateEvidenceDigest;block(swappedDigest);
 
 for(const mutate of [
   (f:F)=>{f.nowMs=NaN},
@@ -156,5 +189,5 @@ const weeklyOnly=fixture();
 for(const owner of [weeklyOnly.policy,weeklyOnly.observation,weeklyOnly.estimate,weeklyOnly.reservation]){
   owner.windows.splice(1);
 }
-assert.equal(planIncludedQuotaPacing(weeklyOnly).decision,'candidate');
+bind(weeklyOnly);assert.equal(planIncludedQuotaPacing(weeklyOnly).decision,'candidate');
 console.log('PASS advisory included quota pacing: deterministic replay, time-to-reset, independent windows, hard cap, measured lease, unknown/stale denial, no dispatch');

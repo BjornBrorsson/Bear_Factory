@@ -4,6 +4,8 @@
  * Exact provider/account/model-bucket evidence must come from a separately
  * trusted coordinator. Never adapt display-only/manual capacity into evidence.
  */
+import { createHash } from 'node:crypto';
+
 export interface QuotaScope {
   providerId: string; accountRef: string; modelId: string; bucketId: string;
 }
@@ -44,6 +46,8 @@ export interface ReservationObservation {
   scope: QuotaScope; workId: string; boundedWorkClass: string; reservationId: string;
   observedAtMs: number; expiresAtMs: number;
   quotaObservedAtMs: number; estimateMeasuredAtMs: number; maxRuntimeMs: number;
+  /** Digest of canonical consumed evidence, not an authentication signature. */
+  quotaEvidenceDigest: string; estimateEvidenceDigest: string;
   /** Attested externally. This pure function cannot create or lock a lease. */
   atomicLeaseSnapshotVerified: true;
   terminalHoldAndRenewVerified: true;
@@ -132,6 +136,46 @@ function indexed(x:unknown):Map<string,Dict> {
 function equalKeys(a:Map<string,Dict>,b:Map<string,Dict>):void {
   if(a.size!==b.size||[...a.keys()].some(k=>!b.has(k)))throw Error('Missing or unexpected applicable window');
 }
+function hashEvidence(domain:string,projection:unknown):string {
+  return createHash('sha256').update(domain).update('\0').update(JSON.stringify(projection)).digest('hex');
+}
+function sortedRows(raw:unknown):Array<[string,Dict]> {
+  return [...indexed(raw)].sort(([a],[b])=>a<b?-1:a>b?1:0);
+}
+function scopeProjection(raw:unknown):string[] {
+  const x=scope(raw);return [x.providerId,x.accountRef,x.modelId,x.bucketId];
+}
+function verifiedObservationSource(raw:unknown):void {
+  if(raw!=='official-api'&&raw!=='official-cli'&&raw!=='verified-account-ui')throw Error('Untrusted observation');
+}
+/**
+ * Hash the exact consumed snapshot fields in canonical window-ID order. This
+ * detects changed values against an already held trusted lease; it creates no
+ * signature, provenance authority, secret binding or atomic lease.
+ */
+export function quotaObservationEvidenceDigest(raw:unknown):string {
+  const o=obj(raw);truth(o.entitlementVerified);truth(o.available);
+  verifiedObservationSource(o.source);
+  const rows=sortedRows(o.windows).map(([key,w])=>{
+    if(w.resetSource!=='provider-reported')throw Error('Unknown reset/window');
+    return [key,whole(w.durationMins,1,WEEK),num(w.usedPercent,0,100),
+      w.availablePercent===undefined?null:num(w.availablePercent,0,100),
+      instant(w.resetAtMs),w.resetSource];
+  });
+  return hashEvidence('bear-factory/included-quota-observation/v1',[
+    scopeProjection(o.scope),instant(o.observedAtMs),o.source,o.entitlementVerified,o.available,rows]);
+}
+/** Canonical digest of bounded-work measurement inputs, not an attestation. */
+export function measuredWorkEvidenceDigest(raw:unknown):string {
+  const e=obj(raw);
+  if(e.source!=='conservative-measured-upper-bound')throw Error('Unbound estimate');
+  const rows=sortedRows(e.windows).map(([key,w])=>[
+    key,whole(w.sampleCount,3,1_000_000),num(w.maxObservedPercent,0.000001,100),
+    num(w.upperBoundPercent,0.000001,100)]);
+  return hashEvidence('bear-factory/included-work-estimate/v1',[
+    scopeProjection(e.scope),id(e.workId),id(e.boundedWorkClass),e.source,
+    instant(e.measuredAtMs),whole(e.maxRuntimeMs,1,MAX_RUNTIME_MS),rows]);
+}
 function result(decision:IncludedQuotaPacingPlan['decision'],reason:IncludedQuotaPacingPlan['reason'],
   windows:readonly WindowPacing[]=[]):IncludedQuotaPacingPlan {
   return {decision,reason,hardEligibleForPlanning:decision==='candidate'||decision==='defer-for-pace',
@@ -160,7 +204,7 @@ export function planIncludedQuotaPacing(input: unknown): IncludedQuotaPacingPlan
     const o=obj(q.observation); exactScope(o.scope,expected);
     const observed=age(o.observedAtMs,now,FRESH_MS);
     truth(o.entitlementVerified);truth(o.available);
-    if(o.source!=='official-api'&&o.source!=='official-cli'&&o.source!=='verified-account-ui')throw Error('Untrusted observation');
+    verifiedObservationSource(o.source);
     const e=obj(q.estimate);exactScope(e.scope,expected);
     if(e.workId!==workId||e.boundedWorkClass!==workClass||e.source!=='conservative-measured-upper-bound')throw Error('Unbound estimate');
     const measured=age(e.measuredAtMs,now,MAX_ESTIMATE_AGE_MS);
@@ -168,9 +212,12 @@ export function planIncludedQuotaPacing(input: unknown): IncludedQuotaPacingPlan
     if(!Number.isSafeInteger(now+runtime+guard))throw Error('Clock overflow');
     const horizon=now+runtime+guard;
     const lease=obj(q.reservation);exactScope(lease.scope,expected);id(lease.reservationId);
+    const leaseObserved=age(lease.observedAtMs,now,FRESH_MS);
     if(lease.workId!==workId||lease.boundedWorkClass!==workClass||lease.quotaObservedAtMs!==observed||
         lease.estimateMeasuredAtMs!==measured||lease.maxRuntimeMs!==runtime||
-        age(lease.observedAtMs,now,FRESH_MS)<observed)throw Error('Lease not bound to exact work and evidence');
+        leaseObserved<observed||leaseObserved<measured||
+        lease.quotaEvidenceDigest!==quotaObservationEvidenceDigest(o)||
+        lease.estimateEvidenceDigest!==measuredWorkEvidenceDigest(e))throw Error('Lease not bound to exact work and evidence');
     truth(lease.atomicLeaseSnapshotVerified);truth(lease.terminalHoldAndRenewVerified);
     if(instant(lease.expiresAtMs)<horizon)throw Error('Insufficient lease horizon');
     const ps=indexed(p.windows),os=indexed(o.windows),es=indexed(e.windows),ls=indexed(lease.windows);
