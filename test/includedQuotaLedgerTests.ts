@@ -191,10 +191,50 @@ async function run(){
   assert.equal(l.claim(rid,hash('a')).decision,'blocked');
  });
  withRoot((root,l)=>{
-  const rid=hold(l,request('first'));time=NOW+100;
+  const first=request('first');const rid=hold(l,first);time=NOW+100;
   const equalTime=request('same-epoch','model-b',NOW);
   equalTime.observation.source='official-api'; // exact source differs despite equal window values
-  block(l,equalTime);assert.equal(l.claim(rid,hash('a')).decision,'blocked');
+  block(l,equalTime);assert.equal(inspect(root).seen[0].fenceAtMs,NOW);
+  assert.equal(l.reserve(first).decision,'duplicate'); // original A replay cannot clear B contradiction
+  assert.equal(inspect(root).seen[0].fenceAtMs,NOW);
+  assert.equal(new IncludedQuotaLedger(config(root)).claim(rid,hash('a')).decision,'blocked');
+  // Alternate optional field with identical arithmetic is another exact difference.
+  const alternate=request('alternate-epoch','model-b',NOW);
+  alternate.observation.windows[0].availablePercent=20;
+  block(l,alternate);assert.equal(l.claim(rid,hash('a')).decision,'blocked');
+  // Strictly newer valid observation may clear the fence, never revive old claim.
+  block(l,request('strictly-newer','model-b',time));
+  assert.equal(inspect(root).seen[0].fenceAtMs,undefined);
+  assert.equal(l.claim(rid,hash('a')).decision,'blocked');
+ });
+ withRoot((root,l)=>{
+  const a=request('first');for(const w of a.observation.windows)w.usedPercent=70;
+  const rid=hold(l,a);time=NOW+100;
+  const b=request('second','model-b',NOW);for(const w of b.observation.windows)w.usedPercent=70;
+  const secondId=hold(l,b); // verified shared model normalization yields identical digest
+  assert.equal(inspect(root).seen[0].fenceAtMs,undefined);
+  assert.equal(l.claim(rid,hash('a')).state,'claimed');
+  assert.equal(l.claim(secondId,hash('a')).state,'claimed');
+ });
+ withRoot((root,l)=>{
+  const unavailable=request('startup-unavailable');
+  const malformed={...unavailable,observation:{...unavailable.observation,available:false}} as unknown as ReservationRequest;
+  block(l,malformed);
+  assert.equal(inspect(root).seen.length,0);assert.equal(inspect(root).unseenFences[0].fenceAtMs,NOW);
+  const reopened=new IncludedQuotaLedger(config(root));
+  block(reopened,request('startup-older','model-b',NOW-100));
+  block(reopened,request('startup-equal','model-a',NOW));
+  assert.equal(inspect(root).entries.length,0);
+  assert.equal(inspect(root).unseenFences[0].fenceAtMs,NOW);
+  time=NOW+100;hold(reopened,request('startup-newer','model-b',time));
+  assert.equal(inspect(root).unseenFences.length,0);
+ });
+ withRoot((root,l)=>{
+  const unavailable=request('untrusted-startup');
+  const malformed={...unavailable,observation:{...unavailable.observation,available:false}} as unknown as ReservationRequest;
+  block(new IncludedQuotaLedger(config(root,{verifyObservation:()=>false})),malformed);
+  assert.equal(inspect(root).unseenFences.length,0);
+  hold(l,request('valid-startup','model-b',NOW-100));
  });
  withRoot((root,l)=>{
   const a=request('a');hold(l,a);time=NOW-1;block(l,request('b')); // clock rollback

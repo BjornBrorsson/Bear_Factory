@@ -18,7 +18,8 @@ interface Entry {
   claimAtMs?:number;terminalAtMs?:number;terminalDigest?:string;reconcileDigest?:string;
 }
 interface Seen {scopeKey:string;observedAtMs:number;bucketEvidenceDigest:string;fenceAtMs?:number;windows:{id:string;resetAtMs:number;usedUnits:number;usedPercent:number}[];}
-interface Ledger {version:2;authorityDigest:string;sequence:number;lastClock:number;entries:Entry[];seen:Seen[];}
+interface Ledger {version:3;authorityDigest:string;sequence:number;lastClock:number;entries:Entry[];seen:Seen[];
+  unseenFences:{scopeKey:string;fenceAtMs:number}[];}
 export interface ReservationRequest {
   workAvailable:boolean;planDigest:string;observation:IncludedQuotaObservation;estimate:MeasuredWorkEstimate;
 }
@@ -50,7 +51,7 @@ function check(x:unknown):asserts x {if(!x)throw Error('Invalid quota authority 
 const id=(x:unknown):x is string=>typeof x==='string'&&/^[A-Za-z0-9._:-]{1,160}$/.test(x);
 const digest=(x:unknown):x is string=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
 const instant=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x)&&x>0;
-const hash=(domain:string,value:unknown)=>createHash('sha256').update('bear-factory/quota-ledger/v2\0'+domain+'\0').update(JSON.stringify(value)).digest('hex');
+const hash=(domain:string,value:unknown)=>createHash('sha256').update('bear-factory/quota-ledger/v3\0'+domain+'\0').update(JSON.stringify(value)).digest('hex');
 const copy=<T>(value:T):T=>JSON.parse(JSON.stringify(value)) as T;
 const bucket=(s:QuotaScope)=>JSON.stringify([s.providerId,s.accountRef,s.bucketId]);
 const model=(s:QuotaScope)=>JSON.stringify([s.providerId,s.accountRef,s.bucketId,s.modelId]);
@@ -162,8 +163,8 @@ export class IncludedQuotaLedger {
       const raw=JSON.parse(encoded) as {payload:Ledger;digest:string};
       check(JSON.stringify(raw)===encoded&&raw.digest===hash('snapshot',raw.payload));
       const l=raw.payload;
-      check(l.version===2&&l.authorityDigest===this.authorityDigest&&Number.isSafeInteger(l.sequence)&&l.sequence>=0&&
-        instant(l.lastClock)&&Array.isArray(l.entries)&&l.entries.length<=MAX_RECORDS&&Array.isArray(l.seen)&&l.seen.length<=100);
+      check(l.version===3&&l.authorityDigest===this.authorityDigest&&Number.isSafeInteger(l.sequence)&&l.sequence>=0&&
+        instant(l.lastClock)&&Array.isArray(l.entries)&&l.entries.length<=MAX_RECORDS&&Array.isArray(l.seen)&&l.seen.length<=100&&Array.isArray(l.unseenFences)&&l.unseenFences.length<=100);
       // The digest catches accidental corruption, not a malicious same-UID writer.
       // Independently validate the critical accounting fields on every read.
       const ids=new Set<string>(),works=new Set<string>(),seen=new Set<string>();
@@ -189,6 +190,10 @@ export class IncludedQuotaLedger {
           same(s.windows.map(w=>w.id),p.windows.map(w=>w.id))&&s.windows.every(w=>instant(w.resetAtMs)&&
           Number.isSafeInteger(w.usedUnits)&&w.usedUnits>=0&&w.usedUnits<=100*SCALE&&units(w.usedPercent)===w.usedUnits));seen.add(s.scopeKey);
       }
+      for(const f of l.unseenFences){
+        check([...this.policies.values()].some(p=>bucket(p.scope)===f.scopeKey)&&!seen.has(f.scopeKey)&&
+          instant(f.fenceAtMs)&&f.fenceAtMs<=l.lastClock);seen.add(f.scopeKey);
+      }
       return l;
     }finally{fs.closeSync(fd);}
   }
@@ -213,7 +218,7 @@ export class IncludedQuotaLedger {
   initialize():void{
     this.lock(()=>{
       this.checkEntriesOnDisk(true);this.createMarker();
-      this.write({version:2,authorityDigest:this.authorityDigest,sequence:0,lastClock:this.now(),entries:[],seen:[]},true);
+      this.write({version:3,authorityDigest:this.authorityDigest,sequence:0,lastClock:this.now(),entries:[],seen:[],unseenFences:[]},true);
     });
   }
   private mutate(fn:(l:Ledger,now:number)=>LedgerResult):LedgerResult {
@@ -228,8 +233,15 @@ export class IncludedQuotaLedger {
     quotaObservationEvidenceDigest(o);
     const windows=sorted(o.windows);check(same(windows.map(w=>w.id),p.windows.map(w=>w.id)));
     const b=bucket(o.scope),prior=l.seen.find(s=>s.scopeKey===b);
-    check(prior?.fenceAtMs===undefined||o.observedAtMs>prior.fenceAtMs);
-    const seen:Seen={scopeKey:b,observedAtMs:o.observedAtMs,bucketEvidenceDigest:bucketEvidence(o),windows:windows.map((w,i)=>{
+    const unseenFence=l.unseenFences.find(f=>f.scopeKey===b);
+    check((prior?.fenceAtMs===undefined||o.observedAtMs>prior.fenceAtMs)&&
+      (!unseenFence||o.observedAtMs>unseenFence.fenceAtMs));
+    const incomingDigest=bucketEvidence(o);
+    // Same timestamp is one immutable shared-window snapshot, not an update
+    // sequence. Even numerically identical observations with different exact
+    // fields are a contradiction; ingestTrusted durably fences the epoch.
+    check(!prior||o.observedAtMs!==prior.observedAtMs||incomingDigest===prior.bucketEvidenceDigest);
+    const seen:Seen={scopeKey:b,observedAtMs:o.observedAtMs,bucketEvidenceDigest:incomingDigest,windows:windows.map((w,i)=>{
       const wp=p.windows[i],reset=w.resetAtMs;
       check(w.durationMins===wp.durationMins&&instant(reset)&&reset>now&&reset<=o.observedAtMs+wp.durationMins*60_000);
       if(w.availablePercent!==undefined)check(Math.abs(w.usedPercent+w.availablePercent-100)<=0.01);
@@ -244,7 +256,8 @@ export class IncludedQuotaLedger {
     })};
     return seen;
   }
-  private setSeen(l:Ledger,s:Seen){l.seen=l.seen.filter(x=>x.scopeKey!==s.scopeKey);l.seen.push(s);}
+  private setSeen(l:Ledger,s:Seen){l.seen=l.seen.filter(x=>x.scopeKey!==s.scopeKey);
+    l.unseenFences=l.unseenFences.filter(x=>x.scopeKey!==s.scopeKey);l.seen.push(s);}
   /** Commit authenticated quota independently of the attempted work. A rejected
    * estimate/plan/terminal proof must never erase known newer capacity data. */
   private ingestTrusted(l:Ledger,o:IncludedQuotaObservation,p:IncludedQuotaPolicy,now:number):Seen|undefined{
@@ -255,9 +268,16 @@ export class IncludedQuotaLedger {
       // Stale genuinely older inputs cannot overwrite the newest observation.
       // A newer/equal trusted but contradictory/unknown observation fences old
       // claims until a strictly newer valid snapshot can be committed.
+      const at=instant(o.observedAtMs)?Math.min(o.observedAtMs,now):now;
       if(prior&&(!instant(o.observedAtMs)||o.observedAtMs>=prior.observedAtMs)){
-        prior.fenceAtMs=Math.max(prior.fenceAtMs??0,prior.observedAtMs,
-          instant(o.observedAtMs)?Math.min(o.observedAtMs,now):now);
+        prior.fenceAtMs=Math.max(prior.fenceAtMs??0,prior.observedAtMs,at);
+      }else if(!prior){
+        // A trusted unavailable/malformed observation may be the first ever
+        // observation. Retain the fence even without a usable snapshot so an
+        // older later-arriving valid result cannot initialize the bucket.
+        const key=bucket(o.scope),existing=l.unseenFences.find(f=>f.scopeKey===key);
+        if(existing)existing.fenceAtMs=Math.max(existing.fenceAtMs,at);
+        else l.unseenFences.push({scopeKey:key,fenceAtMs:at});
       }
       return undefined;
     }

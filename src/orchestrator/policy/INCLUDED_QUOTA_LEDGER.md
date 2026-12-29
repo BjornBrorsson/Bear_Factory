@@ -42,7 +42,12 @@ it in an existing deployment. Tests use synthetic opaque identifiers only.
   verification; valid latest quota is persisted even when the work estimate,
   horizon, authorization, duplicate, no-work request or terminal coverage proof
   is rejected. A trusted contradictory newer/equal observation fences older
-  claims until strictly newer valid data arrives. Claims bind the original
+  claims until strictly newer valid data arrives. The first trusted unavailable
+  or malformed observation also creates a durable per-bucket fence without a
+  usable snapshot, so delayed older data cannot initialize that bucket. A
+  same-timestamp snapshot is immutable: its exact canonical digest must match
+  or it is a contradiction, including a changed source or optional field with
+  identical arithmetic. Replaying the original digest cannot clear the fence. Claims bind the original
   model-specific observation/estimate digests and the exact latest canonical
   shared-bucket observation digest (only the model alias is normalized, because
   the mapping explicitly proves a shared bucket). Earlier claims whose exact
@@ -99,6 +104,8 @@ higher quota observation survives rejected longer-runtime near-reset work,
 invalid estimate, rejected work authorization or coverage, and no-work; the
 prior held work cannot claim after reopening. Forged observations do not poison
 valid holds and trusted reset contradictions fence until newer valid evidence.
-Snapshot format is version 2; no migration of the prior inactive synthetic
+The suite also covers exact-snapshot ABA replay, equivalent snapshots across
+verified shared-model aliases, and startup unavailable followed by older/equal
+valid data then strictly newer recovery. Snapshot format is version 3; no migration of the prior inactive synthetic
 format is supplied. This is not a real provider/no-overage or power-loss
 durability test.
