@@ -40,7 +40,7 @@ const actionState=(state:string):BridgeResult['state']=>{
 function bridgeJob(directory:string,requestId:string,repository:string,now:number):BridgeJob|undefined{
  const row=findTicketExecution(directory,requestId,now);
  if(!row||row.repository.toLowerCase()!==repository.toLowerCase())return undefined;
- return {state:row.state,active:row.active,updatedAt:row.updatedAt,provider:isAgentName(row.provider)?row.provider:null,hasQuestion:!!row.question,testsPassed:row.tests?.passed??null,reviewApproved:row.review?.approved??null,
+ return {state:row.state,waitReason:row.waitReason,retryAt:row.retryAt,recommendedAgent:row.waitReason&&isAgentName(row.recommendedProvider)?row.recommendedProvider:null,active:row.active,updatedAt:row.updatedAt,provider:isAgentName(row.provider)?row.provider:null,hasQuestion:!!row.question,testsPassed:row.tests?.passed??null,reviewApproved:row.review?.approved??null,
   prUrl:isPullUrl(row.prUrl)&&row.prUrl.toLowerCase().startsWith('https://github.com/'+repository.toLowerCase()+'/pull/')?row.prUrl:null,
   sessions:row.sessions.slice(-MAX_BRIDGE_SESSIONS).filter(s=>isAgentName(s.provider)).map(s=>({role:s.role as 'implementation'|'review',provider:s.provider,sessionId:isSessionId(s.sessionId)?s.sessionId:null,state:s.state,active:s.active}))};
 }

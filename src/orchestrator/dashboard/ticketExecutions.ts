@@ -53,9 +53,28 @@ export function readTicketExecutions(directory?: string, now = Date.now()): Tick
   } catch { return { configured: true, available: false, invalidRecords: 0, truncated: false, rows: [] }; }
 }
 /** The job that took this owner request, if the executor has picked it up. */
-export function findTicketExecution(directory: string, requestId: string, now = Date.now()): TicketExecutionRow | undefined {
+export function findTicketExecution(directory: string, requestId: string, now = Date.now()): (TicketExecutionRow & { waitReason: WaitReason | null; retryAt: string | null }) | undefined {
   const job = new TicketJobStore(directory).list().jobs.find(j => j.requestIds.includes(requestId));
-  return job && project(job, now);
+  return job && { ...project(job, now), waitReason: waitReason(job), retryAt: ['paused', 'interrupted'].includes(job.state) ? job.notBefore ?? null : null };
+}
+
+export const WAIT_REASONS = ['no-agent-with-usage', 'usage-limit', 'usage-reading-unavailable', 'agent-not-connected', 'waiting-for-other-work', 'executor-restarted', 'session-failed', 'temporary-error', 'other'] as const;
+export type WaitReason = typeof WAIT_REASONS[number];
+/** Matches the executor's own wording, so that no free text has to be passed on. Unknown wording is 'other'. */
+const WAIT_TEXT: [RegExp, WaitReason][] = [
+  [/tried again\.$/, 'temporary-error'],
+  [/no approved agent has confirmed included usage/i, 'no-agent-with-usage'],
+  [/% of the included usage is spent|reached its included usage limit/, 'usage-limit'],
+  [/ is paused: /, 'usage-reading-unavailable'],
+  [/is not connected to the executor for this project/, 'agent-not-connected'],
+  [/^Waiting for /, 'waiting-for-other-work'],
+  [/^The executor (?:restarted|stopped)/, 'executor-restarted'],
+  [/^The (?:session failed|review gave no verdict)/, 'session-failed']
+];
+/** Why a paused or interrupted job is not running; null in every other state. */
+export function waitReason(job: Pick<TicketJob, 'state' | 'message'>): WaitReason | null {
+  if (job.state !== 'paused' && job.state !== 'interrupted') return null;
+  return WAIT_TEXT.find(([text]) => text.test(job.message))?.[1] ?? 'other';
 }
 
 export interface ExecutorAgents { repository: string; agents: string[]; }

@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
 import { JOB_STATES, JobState } from '../executor/jobStore';
+import { WAIT_REASONS, WaitReason } from '../dashboard/ticketExecutions';
 
 export const MAX_COMMAND_BYTES=8192, MAX_RESULT_BYTES=2048, MAX_TTL_MS=24*3600000;
 const UUID=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -70,14 +71,16 @@ const CODES=['status','action-status','find-ticket','ambiguous-ticket','assignme
 export interface BridgeTicketMetadata {repository:string;ticketId:string;column:string|null;assignee:string|null;detailKey:string|null;blobSha:string|null;writeEnabled:boolean;triage:'agent-ready'|'split'|'human-gate'|null;}
 export interface BridgeSession {role:'implementation'|'review';provider:string;sessionId:string|null;state:string;active:boolean;}
 /** The dispatcher's own record of a job. Free text (messages, questions, findings) stays on the server. */
-export interface BridgeJob {state:JobState;active:boolean;updatedAt:string;provider:string|null;hasQuestion:boolean;testsPassed:boolean|null;reviewApproved:boolean|null;prUrl:string|null;sessions:BridgeSession[];}
+export interface BridgeJob {state:JobState;/** Set while the job is paused or interrupted. */waitReason:WaitReason|null;retryAt:string|null;recommendedAgent:string|null;active:boolean;updatedAt:string;provider:string|null;hasQuestion:boolean;testsPassed:boolean|null;reviewApproved:boolean|null;prUrl:string|null;sessions:BridgeSession[];}
 export const MAX_BRIDGE_SESSIONS=4;
 export const isSessionId=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(v)&&!SECRET.test(v);
 const SESSION_STATES=['running','completed','failed','interrupted'];
 export const isPullUrl=(v:unknown):v is string=>typeof v==='string'&&v.length<=250&&/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d{0,9}$/.test(v);
 function verifyJob(v:unknown):void{
- const j=exactObject(v,['state','active','updatedAt','provider','hasQuestion','testsPassed','reviewApproved','prUrl','sessions']);
- timestamp(j.updatedAt);
+ // Results saved before these fields existed must stay valid.
+ const j=exactObject(v&&typeof v==='object'&&!('waitReason' in v)?{waitReason:null,retryAt:null,recommendedAgent:null,...v}:v,['state','waitReason','retryAt','recommendedAgent','active','updatedAt','provider','hasQuestion','testsPassed','reviewApproved','prUrl','sessions']);
+ timestamp(j.updatedAt);if(j.retryAt!==null)timestamp(j.retryAt);
+ if((j.waitReason!==null&&!(WAIT_REASONS as readonly unknown[]).includes(j.waitReason))||(j.recommendedAgent!==null&&!isAgentName(j.recommendedAgent)))throw Error('invalid-job-result');
  if(!(JOB_STATES as readonly unknown[]).includes(j.state)||typeof j.active!=='boolean'||typeof j.hasQuestion!=='boolean'||![null,true,false].includes(j.testsPassed as any)||![null,true,false].includes(j.reviewApproved as any)||(j.provider!==null&&!isAgentName(j.provider))||(j.prUrl!==null&&!isPullUrl(j.prUrl))||!Array.isArray(j.sessions)||j.sessions.length>MAX_BRIDGE_SESSIONS)throw Error('invalid-job-result');
  for(const raw of j.sessions){const s=exactObject(raw,['role','provider','sessionId','state','active']);if(!['implementation','review'].includes(s.role as string)||!isAgentName(s.provider)||(s.sessionId!==null&&!isSessionId(s.sessionId))||!SESSION_STATES.includes(s.state as string)||typeof s.active!=='boolean')throw Error('invalid-job-result')}
 }

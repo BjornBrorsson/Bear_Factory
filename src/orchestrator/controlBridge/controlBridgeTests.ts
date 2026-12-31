@@ -6,7 +6,7 @@ import { digest, gitBlob, immutableWrite, parseJson, validateCommand, verifyEnve
 import { applyCommand, applyConfig, ApplyConfig } from './controlBridgeApply';
 import { BridgeGitHub, fetchOnce, FetchConfig, verifyIssue, checkRepository } from './controlBridgeFetch';
 import { ticketDetailKey, writeTicketDetail } from '../dashboard/ticketDetails';
-import { publishExecutorAgents } from '../dashboard/ticketExecutions';
+import { publishExecutorAgents, waitReason } from '../dashboard/ticketExecutions';
 import { TicketActionStore } from '../dashboard/ticketActions';
 import { TicketJobStore } from '../executor/jobStore';
 
@@ -132,10 +132,20 @@ async function main(){
   job.sessions.push({role:'implementation',provider:'codex',model:'m',sessionId:'0199-abc',state:'running',startedAt:at,lastSeenAt:at,lastMessage:'Private message'});
   store.transition(job,'implementing','Private progress');
   const progress=run('action-status',{actionId:started}),view=progress.r.job!;
-  assert.deepEqual({...view,updatedAt:''},{state:'implementing',active:true,updatedAt:'',provider:'codex',hasQuestion:true,testsPassed:null,reviewApproved:null,prUrl:job.prUrl,sessions:[{role:'implementation',provider:'codex',sessionId:'0199-abc',state:'running',active:true}]});
+  assert.deepEqual({...view,updatedAt:''},{state:'implementing',waitReason:null,retryAt:null,recommendedAgent:null,active:true,updatedAt:'',provider:'codex',hasQuestion:true,testsPassed:null,reviewApproved:null,prUrl:job.prUrl,sessions:[{role:'implementation',provider:'codex',sessionId:'0199-abc',state:'running',active:true}]});
   assert.ok(!JSON.stringify(progress.r).includes('Private'));
   assert.throws(()=>verifyResult({...progress.r,job:{...view,message:'text'}},progress.e));
+  const {waitReason:w,retryAt:ra,recommendedAgent:rec,...older}=view;assert.doesNotThrow(()=>verifyResult({...progress.r,job:older},progress.e));
   assert.throws(()=>verifyResult({...progress.r,job:{...view,prUrl:'https://example.com/pull/7'}},progress.e));
+  // A paused job says why and when it is tried again, in fixed words.
+  job.notBefore=new Date(now+600000).toISOString();job.recommendedProvider='codex';
+  store.transition(job,'paused','devin-cloud-pro is paused: The provider is reported as unavailable. codex has included usage left; assign the ticket to it to continue.');
+  const paused=run('action-status',{actionId:started});
+  assert.deepEqual([paused.r.job!.waitReason,paused.r.job!.retryAt,paused.r.job!.recommendedAgent],['usage-reading-unavailable',job.notBefore,'codex']);
+  assert.throws(()=>verifyResult({...paused.r,job:{...paused.r.job!,waitReason:'free text'}},paused.e));
+  for(const [message,reason] of [['codex is paused: 95% of the included usage is spent; the limit for new work is 90%.','usage-limit'],['codex reached its included usage limit during the session.','usage-limit'],['No approved agent has confirmed included usage. codex: The capacity reading is too old.','no-agent-with-usage'],['The change is ready for review, but no approved agent has confirmed included usage.','no-agent-with-usage'],['x is not connected to the executor for this project. No other approved agent has included usage left.','agent-not-connected'],['Waiting for T0.','waiting-for-other-work'],['fetch failed It will be tried again.','temporary-error'],['Private wording','other']])assert.equal(waitReason({state:'paused',message}),reason,message);
+  assert.equal(waitReason({state:'interrupted',message:'The executor restarted during this step. It will continue from the last saved step.'}),'executor-restarted');
+  assert.equal(waitReason({state:'interrupted',message:'The session failed: Private'}),'session-failed');
   for(let i=0;i<6;i++)job.sessions.push({...job.sessions[0],role:'review',provider:'devin-cloud-max',sessionId:'s'.repeat(60),state:'completed'});
   job.prUrl='https://github.com/example/other/pull/7';store.save(job);
   const many=run('action-status',{actionId:started}).r;
