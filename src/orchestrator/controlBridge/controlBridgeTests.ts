@@ -9,6 +9,7 @@ import { ticketDetailKey, writeTicketDetail } from '../dashboard/ticketDetails';
 import { publishExecutorAgents, waitReason } from '../dashboard/ticketExecutions';
 import { TicketActionStore } from '../dashboard/ticketActions';
 import { TicketJobStore } from '../executor/jobStore';
+import { processStart } from '../executor/providerSession';
 
 async function main(){
  const parent=fs.realpathSync(process.cwd()),root=fs.mkdtempSync(path.join(parent,'bridge-tests-'));
@@ -146,6 +147,27 @@ async function main(){
   for(const [message,reason] of [['codex is paused: 95% of the included usage is spent; the limit for new work is 90%.','usage-limit'],['codex reached its included usage limit during the session.','usage-limit'],['No approved agent has confirmed included usage. codex: The capacity reading is too old.','no-agent-with-usage'],['The change is ready for review, but no approved agent has confirmed included usage.','no-agent-with-usage'],['x is not connected to the executor for this project. No other approved agent has included usage left.','agent-not-connected'],['Waiting for T0.','waiting-for-other-work'],['fetch failed It will be tried again.','temporary-error'],['Private wording','other']])assert.equal(waitReason({state:'paused',message}),reason,message);
   assert.equal(waitReason({state:'interrupted',message:'The executor restarted during this step. It will continue from the last saved step.'}),'executor-restarted');
   assert.equal(waitReason({state:'interrupted',message:'The session failed: Private'}),'session-failed');
+  assert.equal(paused.r.dispatcherRunning,false);
+  fs.writeFileSync(path.join(jobs,'executor.lock'),process.pid+' '+processStart(process.pid));
+  // The overview: every job in one answer, without text.
+  const overview=run('jobs',{});
+  assert.equal(overview.r.dispatcherRunning,process.platform==='linux');
+  assert.deepEqual(overview.r.jobs!.map(j=>[j.repository,j.ticketId,j.agent,j.job.state,j.job.waitReason,j.job.sessions.length]),[[project,'T1','codex','paused','usage-reading-unavailable',1]]);
+  assert.ok(!JSON.stringify(overview.r).includes('Private'));
+  assert.throws(()=>verifyResult({...overview.r,jobs:[{...overview.r.jobs![0],title:'x'}]},overview.e));
+  assert.equal(run('jobs',{},acl).r.code,'executor-unavailable');assert.throws(()=>make(command('jobs',{repository:project})));
+  const crowd=dir('crowd'),many2=new TicketJobStore(crowd);many2.initialize();
+  for(let i=0;i<30;i++){const j=many2.create({id:randomUUID(),source:'assignment',project:'Example',repository:i===29?'example/unlisted':project,ticketId:'T'+i,ticketPath:'Tickets/Backlog/T'+i+'.md',title:'Private',requestedAgent:'devin-cloud-max'} as any,[])!;j.sessions.push({...job.sessions[0],provider:'devin-cloud-max',sessionId:'s'.repeat(60)});j.prUrl='https://github.com/'+project+'/pull/'+(1000+i);many2.transition(j,i===0?'completed':'paused','x')}
+  const full=run('jobs',{},{...live,executorJobs:crowd}).r;
+  assert.deepEqual([full.jobs!.length,full.moreJobs,full.jobs!.some(j=>j.repository!==project||j.ticketId==='T0')],[25,4,false]);
+  assert.ok(Buffer.byteLength(JSON.stringify(full))<16384,'size '+JSON.stringify(full).length);
+  // Two tickets with one ID: the file name says which one.
+  const twinPath='Tickets/Backlog/T1_Other.md',twinKey=ticketDetailKey(project,revision,twinPath);
+  snapshot([{...b,tickets:[t,{...t,ticketPath:'Backlog/T1_Other.md',detailKey:twinKey}]}]);
+  writeTicketDetail(acl.snapshotFile,{key:twinKey,repository:project,revision,ticketPath:twinPath,blobSha,markdown:'Other content'});
+  const twin=run('start',{repository:project,ticketId:'T1_Other',agent:'codex'});
+  assert.equal(twin.r.state,'with-dispatcher');assert.equal(new TicketActionStore(live.inboxRoot).list().find(a=>a.id===twin.e.command.id)!.ticketPath,twinPath);
+  snapshot([b]);
   for(let i=0;i<6;i++)job.sessions.push({...job.sessions[0],role:'review',provider:'devin-cloud-max',sessionId:'s'.repeat(60),state:'completed'});
   job.prUrl='https://github.com/example/other/pull/7';store.save(job);
   const many=run('action-status',{actionId:started}).r;

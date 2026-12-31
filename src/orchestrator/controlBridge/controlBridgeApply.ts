@@ -1,10 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
-import { absolute, BridgeJob, directory, isAgentName, isPullUrl, isSessionId, MAX_BRIDGE_SESSIONS, exactObject, immutableWrite, isPositiveInt, isRepo, isSha, safeTicketLabel, listIds, loadConfig, MAX_COMMAND_BYTES, MAX_RESULT_BYTES, parseJson, secureRead, validateCommand, verifyEnvelope, verifyResult, BridgeResult, VerifiedCommand } from './controlBridge';
+import { absolute, BridgeJob, directory, isAgentName, isPullUrl, isSessionId, isTicketId, MAX_BRIDGE_JOBS, MAX_BRIDGE_SESSIONS, exactObject, immutableWrite, isPositiveInt, isRepo, isSha, safeTicketLabel, listIds, loadConfig, MAX_COMMAND_BYTES, MAX_RESULT_BYTES, parseJson, secureRead, validateCommand, verifyEnvelope, verifyResult, BridgeResult, VerifiedCommand } from './controlBridge';
 import { readPortfolioSnapshot, PORTFOLIO_SNAPSHOT_MAX_BYTES, PortfolioSnapshotBoard } from '../dashboard/portfolioSnapshot';
 import { hasTicketDetail, readTicketDetail, ticketDetailKey } from '../dashboard/ticketDetails';
 import { readTicketTriage } from '../dashboard/ticketTriage';
-import { readExecutorAgents, findTicketExecution } from '../dashboard/ticketExecutions';
+import { executorRunning, readExecutorAgents, findTicketExecution, listTicketExecutions, TicketExecutionStatus } from '../dashboard/ticketExecutions';
 import { assignableAgents, TicketActionStore } from '../dashboard/ticketActions';
 import { TicketPublishQueue } from '../dashboard/ticketPublisher';
 import { DirectTicketLaneConfig, validateDirectTicketLane, assertSeparateDirectLane, directLaneMatches } from '../dashboard/directTicketLane';
@@ -37,12 +37,11 @@ const actionState=(state:string):BridgeResult['state']=>{
  return 'pending';
 };
 /** Fixed fields only. What an agent wrote stays on the server. */
-function bridgeJob(directory:string,requestId:string,repository:string,now:number):BridgeJob|undefined{
- const row=findTicketExecution(directory,requestId,now);
- if(!row||row.repository.toLowerCase()!==repository.toLowerCase())return undefined;
+function bridgeJob(row:TicketExecutionStatus,sessions=MAX_BRIDGE_SESSIONS):BridgeJob{
+ const repository=row.repository;
  return {state:row.state,waitReason:row.waitReason,retryAt:row.retryAt,recommendedAgent:row.waitReason&&isAgentName(row.recommendedProvider)?row.recommendedProvider:null,active:row.active,updatedAt:row.updatedAt,provider:isAgentName(row.provider)?row.provider:null,hasQuestion:!!row.question,testsPassed:row.tests?.passed??null,reviewApproved:row.review?.approved??null,
   prUrl:isPullUrl(row.prUrl)&&row.prUrl.toLowerCase().startsWith('https://github.com/'+repository.toLowerCase()+'/pull/')?row.prUrl:null,
-  sessions:row.sessions.slice(-MAX_BRIDGE_SESSIONS).filter(s=>isAgentName(s.provider)).map(s=>({role:s.role as 'implementation'|'review',provider:s.provider,sessionId:isSessionId(s.sessionId)?s.sessionId:null,state:s.state,active:s.active}))};
+  sessions:row.sessions.slice(-sessions).filter(s=>isAgentName(s.provider)).map(s=>({role:s.role as 'implementation'|'review',provider:s.provider,sessionId:isSessionId(s.sessionId)?s.sessionId:null,state:s.state,active:s.active}))};
 }
 export function applyCommand(e:VerifiedCommand,config:ApplyConfig,now=Date.now(),internalRequestTime?:number):BridgeResult{
  const command=e.command,resultBase={version:1 as const,id:command.id,action:command.action,commandDigest:e.commandDigest,processedAt:new Date(now).toISOString()};
@@ -54,6 +53,11 @@ export function applyCommand(e:VerifiedCommand,config:ApplyConfig,now=Date.now()
   secureRead(config.snapshotFile,PORTFOLIO_SNAPSHOT_MAX_BYTES);
   const boards=readPortfolioSnapshot(config.snapshotFile).filter(b=>privateBoard(b,config));
   if(command.action==='status')return result('ok','status',{boards:boards.length,ready:boards.reduce((n,b)=>n+b.ready.length,0),blocked:boards.reduce((n,b)=>n+b.blocked.length,0)});
+  if(command.action==='jobs'){
+   if(!config.executorJobs)return result('rejected','executor-unavailable');
+   const known=listTicketExecutions(config.executorJobs,now).filter(r=>boards.some(b=>b.repository!.toLowerCase()===r.repository.toLowerCase())&&isTicketId(r.ticketId)&&isAgentName(r.requestedAgent));
+   return result('ok','jobs',{dispatcherRunning:executorRunning(config.executorJobs),jobs:known.slice(0,MAX_BRIDGE_JOBS).map(r=>({repository:r.repository,ticketId:r.ticketId,agent:r.requestedAgent,job:bridgeJob(r,1)})),moreJobs:Math.max(0,known.length-MAX_BRIDGE_JOBS)});
+  }
   const agentsFor=(repository:string)=>readExecutorAgents(config.executorJobs,repository);
   let located:{detailKey:string;blobSha:string}|undefined;
   if(command.action==='find-ticket'||command.action==='start'){
@@ -63,7 +67,8 @@ export function applyCommand(e:VerifiedCommand,config:ApplyConfig,now=Date.now()
    const board=eligible[0];
    if(board.mode!=='tickets')return result('not-found','not-found');
    if(!freshBoard(board,config,now)||!Array.isArray(board.tickets))return result('rejected','stale-ticket');
-   const matches=board.tickets.filter(t=>t.id===command.ticketId);
+   // The file name tells two tickets with the same ID apart.
+   const byId=board.tickets.filter(t=>t.id===command.ticketId),matches=byId.length?byId:board.tickets.filter(t=>path.posix.basename(t.ticketPath,'.md')===command.ticketId);
    if(!matches.length)return result('not-found','not-found');
    if(matches.length!==1)return result('rejected','ambiguous-ticket');
    const ticket=matches[0];
@@ -79,7 +84,7 @@ export function applyCommand(e:VerifiedCommand,config:ApplyConfig,now=Date.now()
    let triage: 'agent-ready'|'split'|'human-gate'|null=null;
    try{
     secureRead(path.join(path.dirname(config.snapshotFile),'ticket-triage.json'),256*1024);
-    const entries=readTicketTriage(config.snapshotFile).filter(t=>t.repository===command.repository&&t.id===command.ticketId&&t.ticketPath===ticket.ticketPath&&t.blobSha===ticket.blobSha&&t.detailKey===ticket.detailKey&&t.current);
+    const entries=readTicketTriage(config.snapshotFile).filter(t=>t.repository===command.repository&&t.id===ticket.id&&t.ticketPath===ticket.ticketPath&&t.blobSha===ticket.blobSha&&t.detailKey===ticket.detailKey&&t.current);
     if(pair&&entries.length===1&&Date.parse(entries[0].checkedAt)<=now+120000)triage=entries[0].classification;
    }catch{/* absent or untrusted triage metadata is simply unknown */}
    return result('ok','find-ticket',{ticket:{repository:command.repository,ticketId:command.ticketId,column:safeTicketLabel(ticket.column)?ticket.column:null,assignee:safeTicketLabel(ticket.assignee)?ticket.assignee:null,detailKey:pair?ticket.detailKey!:null,blobSha:pair?ticket.blobSha!:null,writeEnabled:board.writeEnabled,triage},...(agentsFor(command.repository).length?{agents:agentsFor(command.repository)}:{})});
@@ -91,8 +96,9 @@ export function applyCommand(e:VerifiedCommand,config:ApplyConfig,now=Date.now()
    const action=actions.status(command.actionId);
    if(!action||!boards.some(b=>b.repository===action.repository))return result('not-found','not-found');
    const chosen=action.reconciliation?.agent||action.route?.agent||(action.value==='orchestrator'?'auto':action.value),agent=action.kind==='assign'&&isAgentName(chosen)?chosen:null;
-   const job=action.executor&&config.executorJobs?bridgeJob(config.executorJobs,action.id,action.repository,now):undefined;
-   return result(actionState(action.state),'action-status',{...(agent?{agent}:{}),...(job?{job}:{})});
+   const row=action.executor&&config.executorJobs?findTicketExecution(config.executorJobs,action.id,now):undefined;
+   const job=row&&row.repository.toLowerCase()===action.repository.toLowerCase()?bridgeJob(row):undefined;
+   return result(actionState(action.state),'action-status',{...(agent?{agent}:{}),...(job?{job}:{}),...(action.executor&&config.executorJobs?{dispatcherRunning:executorRunning(config.executorJobs)}:{})});
   }
   const target=command.action==='start'?{kind:'assign' as const,value:command.agent,...located!}:{kind:command.action,value:command.value,detailKey:command.detailKey,blobSha:command.blobSha};
   const executorAgents=agentsFor(command.repository),toExecutor=target.kind==='assign'&&executorAgents.length>0;

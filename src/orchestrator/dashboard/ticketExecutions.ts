@@ -1,7 +1,8 @@
 import * as path from 'path';
 import * as fs from 'fs';
 import { randomUUID } from 'crypto';
-import { ACTIVE_STATES, JobState, TicketJob, TicketJobStore } from '../executor/jobStore';
+import { ACTIVE_STATES, JobState, TERMINAL_STATES, TicketJob, TicketJobStore } from '../executor/jobStore';
+import { processStart } from '../executor/providerSession';
 
 /** A running session writes a heartbeat every 30 seconds; without a fresh one it is not shown as active. */
 const FRESH_MS = 3 * 60000;
@@ -53,9 +54,24 @@ export function readTicketExecutions(directory?: string, now = Date.now()): Tick
   } catch { return { configured: true, available: false, invalidRecords: 0, truncated: false, rows: [] }; }
 }
 /** The job that took this owner request, if the executor has picked it up. */
-export function findTicketExecution(directory: string, requestId: string, now = Date.now()): (TicketExecutionRow & { waitReason: WaitReason | null; retryAt: string | null }) | undefined {
+export type TicketExecutionStatus = TicketExecutionRow & { waitReason: WaitReason | null; retryAt: string | null };
+const status = (job: TicketJob, now: number): TicketExecutionStatus =>
+  ({ ...project(job, now), waitReason: waitReason(job), retryAt: ['paused', 'interrupted'].includes(job.state) ? job.notBefore ?? null : null });
+export function findTicketExecution(directory: string, requestId: string, now = Date.now()): TicketExecutionStatus | undefined {
   const job = new TicketJobStore(directory).list().jobs.find(j => j.requestIds.includes(requestId));
-  return job && { ...project(job, now), waitReason: waitReason(job), retryAt: ['paused', 'interrupted'].includes(job.state) ? job.notBefore ?? null : null };
+  return job && status(job, now);
+}
+/** Unfinished jobs first, then the latest finished ones. */
+export function listTicketExecutions(directory: string, now = Date.now()): TicketExecutionStatus[] {
+  const finished = (j: TicketJob) => Number(TERMINAL_STATES.includes(j.state));
+  return new TicketJobStore(directory).list().jobs.sort((a, b) => finished(a) - finished(b) || b.updatedAt.localeCompare(a.updatedAt)).map(j => status(j, now));
+}
+/** Whether the process that holds the executor lock is still alive. */
+export function executorRunning(directory: string): boolean {
+  try {
+    const [pid, started] = fs.readFileSync(path.join(directory, 'executor.lock'), 'utf8').trim().split(' ');
+    return !!started && processStart(Number(pid)) === started;
+  } catch { return false; }
 }
 
 export const WAIT_REASONS = ['no-agent-with-usage', 'usage-limit', 'usage-reading-unavailable', 'agent-not-connected', 'waiting-for-other-work', 'executor-restarted', 'session-failed', 'temporary-error', 'other'] as const;
