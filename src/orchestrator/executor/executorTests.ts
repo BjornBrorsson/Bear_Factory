@@ -52,11 +52,11 @@ class World {
   private clock = 0;
   public readonly logs: string[] = [];
 
-  constructor(files: Record<string, string>) {
+  constructor(files: Record<string, string>, objectFormat = 'sha1') {
     fs.mkdirSync(this.bin);
     for (const name of ['codex', 'claude']) fs.writeFileSync(path.join(this.bin, name), FAKE_CLI, { mode: 0o755 });
     this.plan();
-    cp.execFileSync('git', ['init', '-q', '--bare', '-b', 'main', this.remote]);
+    cp.execFileSync('git', ['init', '-q', '--bare', '--object-format=' + objectFormat, '-b', 'main', this.remote]);
     cp.execFileSync('git', ['clone', '-q', this.remote, this.seed], { stdio: 'ignore' });
     this.push({ 'value.txt': '1\n', 'other.txt': 'a\n', 'Tickets/Completed/DEM-1_first.md': ticket('DEM-1', 'First'), ...files });
     const p = (name: string) => path.join(this.root, name);
@@ -395,6 +395,17 @@ if (process.getuid?.() === 0) inWorld('agents and checks run without access to t
   const job = await w.run();
   assert.equal(job.state, 'completed', job.message);
   assert.ok(w.calls().every(c => c.uid === 65534 && !c.seesGit));
+});
+
+test('a repository with SHA-256 object names completes the same lifecycle', async () => {
+  const w = new World(basic, 'sha256');
+  try {
+    w.action('assign', 'codex', PATH);
+    w.plan(FIX, APPROVE);
+    const job = await w.run();
+    assert.equal(job.state, 'completed', job.message);
+    assert.equal(job.headSha?.length, 64);
+  } finally { w.remove(); }
 });
 
 test('command lines keep to included usage and isolate project settings', () => {

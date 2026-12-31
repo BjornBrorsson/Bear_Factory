@@ -5,7 +5,8 @@ import { killGroup, runnerEnvironment } from './providerSession';
 
 export interface RunAs { uid?: number; gid?: number; home: string; path?: string; }
 export interface CommandResult { exitCode: number; output: string; }
-const SHA = /^[a-f0-9]{40}$/;
+/** Repositories use SHA-1 or SHA-256 object names. */
+const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
 /**
  * Git data stays in a directory only the executor can read. Agents get a plain
@@ -20,14 +21,14 @@ export class JobWorkspace {
   }
   public tree(name: 'work' | 'verify' | 'review'): string { return path.join(this.root, name); }
 
-  private git(args: string[], options: { tree?: string; input?: string; auth?: boolean; allowFailure?: boolean } = {}): string {
+  private git(args: string[], options: { tree?: string; input?: string; auth?: boolean; allowFailure?: boolean; standalone?: boolean } = {}): string {
     const settings: [string, string][] = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['gc.auto', '0'], ['core.quotePath', 'false'], ['commit.gpgSign', 'false']];
     // Through the environment, so the token never appears in a process list or on disk.
     if (options.auth && this.token) settings.push(['http.https://github.com/.extraheader', 'AUTHORIZATION: basic ' + Buffer.from('x-access-token:' + this.token).toString('base64')]);
     const env: NodeJS.ProcessEnv = {
-      PATH: process.env.PATH, HOME: this.root, LANG: 'C.UTF-8', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_DIR: this.gitDir,
+      PATH: process.env.PATH, HOME: this.root, LANG: 'C.UTF-8', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0',
       GIT_AUTHOR_NAME: this.author.name, GIT_AUTHOR_EMAIL: this.author.email, GIT_COMMITTER_NAME: this.author.name, GIT_COMMITTER_EMAIL: this.author.email,
-      GIT_CONFIG_COUNT: String(settings.length), ...(args[0] === 'init' ? {} : { GIT_WORK_TREE: options.tree || this.root })
+      GIT_CONFIG_COUNT: String(settings.length), ...(options.standalone ? {} : { GIT_DIR: this.gitDir, GIT_WORK_TREE: options.tree || this.root })
     };
     for (const name of ['HTTPS_PROXY', 'https_proxy', 'SSL_CERT_FILE', 'GIT_SSL_CAINFO', 'NO_PROXY']) if (process.env[name]) env[name] = process.env[name];
     settings.forEach(([key, value], i) => { env['GIT_CONFIG_KEY_' + i] = key; env['GIT_CONFIG_VALUE_' + i] = value; });
@@ -47,7 +48,10 @@ export class JobWorkspace {
     fs.mkdirSync(this.root, { recursive: true });
     fs.chmodSync(this.root, 0o711);
     if (!fs.existsSync(this.gitDir)) {
-      this.git(['init', '-q', '--bare', this.gitDir]);
+      // The local copy must use the same object format as the remote, or the fetch is refused.
+      const tip = this.git(['ls-remote', this.remote, 'refs/heads/' + branch], { auth: true, standalone: true }).split(/\s/)[0];
+      if (!SHA.test(tip)) throw new Error('The default branch was not found');
+      this.git(['init', '-q', '--bare', '--object-format=' + (tip.length === 64 ? 'sha256' : 'sha1'), this.gitDir], { standalone: true });
       fs.chmodSync(this.gitDir, 0o700);
     }
     this.git(['fetch', '-q', '--no-tags', this.remote, '+refs/heads/' + branch + ':refs/factory/base'], { auth: true });

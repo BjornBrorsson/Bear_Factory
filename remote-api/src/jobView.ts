@@ -20,7 +20,7 @@ export function projectJobs(raw: unknown, projects: Project[], maxAgeSeconds: nu
     return [{
       jobId: text(r.id, 40), project: project.alias, ticketId: text(r.ticketId, 200), title: text(r.title, 500), state: text(r.state, 40), active: !stale && r.active === true,
       message: text(r.message, 1000), question: text(r.question, 1000), agent: text(r.provider, 40), recommendedAgent: text(r.recommendedProvider, 40),
-      createdAt: time(r.createdAt), updatedAt: time(r.updatedAt), pullRequest: pullRequest(r.prUrl), mergeCommit: text(r.mergeSha, 40),
+      createdAt: time(r.createdAt), updatedAt: time(r.updatedAt), pullRequest: pullRequest(r.prUrl), mergeCommit: text(r.mergeSha, 64),
       tests: tests && { passed: tests.passed === true, checkedAt: time(tests.checkedAt) },
       review: review && { approved: review.approved === true, checkedAt: time(review.checkedAt), findings: Array.isArray(review.findings) ? review.findings.slice(0, 30).map(f => text(f, 1000)) : [] },
       sessions: list(r.sessions, 20).map(s => ({
