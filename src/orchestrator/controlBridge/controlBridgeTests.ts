@@ -3,9 +3,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { digest, gitBlob, immutableWrite, parseJson, validateCommand, verifyEnvelope, verifyResult, VerifiedCommand } from './controlBridge';
-import { applyCommand, ApplyConfig } from './controlBridgeApply';
+import { applyCommand, applyConfig, ApplyConfig } from './controlBridgeApply';
 import { BridgeGitHub, fetchOnce, FetchConfig, verifyIssue, checkRepository } from './controlBridgeFetch';
 import { ticketDetailKey, writeTicketDetail } from '../dashboard/ticketDetails';
+import { publishExecutorAgents } from '../dashboard/ticketExecutions';
+import { TicketActionStore } from '../dashboard/ticketActions';
+import { TicketJobStore } from '../executor/jobStore';
 
 async function main(){
  const parent=fs.realpathSync(process.cwd()),root=fs.mkdtempSync(path.join(parent,'bridge-tests-'));
@@ -85,6 +88,54 @@ async function main(){
   snapshot([b],new Date(now-2*3600000).toISOString());
   assert.equal(applyCommand(make(command('assign',target)),acl,now).code,'stale-ticket');
   snapshot([b]);
+  // With an executor, a start goes straight to it: one durable request, nothing in the publication queue.
+  const jobs=dir('jobs'),store=new TicketJobStore(jobs);store.initialize();
+  const agents=['codex','claude-code','devin-cli-pro','devin-cli-max','antigravity','devin-cloud-pro','devin-cloud-max'];
+  publishExecutorAgents(jobs,[{repository:project,agents}]);
+  const live:ApplyConfig={...acl,inboxRoot:dir('live-inbox'),publishQueue:dir('live-publication'),publishResults:dir('live-published'),executorJobs:jobs};
+  assert.equal(applyConfig(live).executorJobs,jobs);assert.throws(()=>applyConfig({...live,executorJobs:live.inboxRoot}));assert.throws(()=>applyConfig({...live,executorJobs:'jobs'}));
+  const run=(action:string,extra:object,cfg=live)=>{const e=make(command(action,extra));return {e,r:verifyResult(applyCommand(e,cfg,now),e)}};
+  assert.deepEqual(run('find-ticket',{repository:project,ticketId:'T1'}).r.agents,agents);
+  for(const agent of ['auto',...agents]){
+   const {e,r}=run('start',{repository:project,ticketId:'T1',agent});
+   assert.equal(r.state,'with-dispatcher');assert.equal(r.code,'start-request');assert.equal(r.agent,agent);
+   const saved=new TicketActionStore(live.inboxRoot).list().find(a=>a.id===e.command.id)!;
+   assert.equal(saved.executor,true);assert.equal(saved.value,agent==='auto'?'orchestrator':agent);
+   assert.equal(run('action-status',{actionId:e.command.id}).r.agent,agent);
+   assert.equal(run('assign',{...target,value:agent}).r.state,'with-dispatcher');
+  }
+  assert.equal(fs.readdirSync(live.publishQueue).length,0);
+  const requests=()=>fs.readdirSync(live.inboxRoot).length,before=requests();
+  const refused=run('start',{repository:project,ticketId:'T1',agent:'devin-cli'}).r;
+  assert.equal(refused.code,'agent-unavailable');assert.deepEqual(refused.agents,agents);
+  assert.equal(run('assign',{...target,value:'other-agent'}).r.code,'agent-unavailable');
+  assert.equal(run('start',{repository:project,ticketId:'T1',agent:'codex'},acl).r.code,'agent-unavailable');
+  assert.equal(run('start',{repository:project,ticketId:'T2',agent:'codex'}).r.code,'not-found');
+  assert.equal(run('start',{repository:'example/public',ticketId:'T1',agent:'codex'}).r.code,'scope-denied');
+  for(const agent of ['','Codex','codex; id','../codex',7])assert.throws(()=>make(command('start',{repository:project,ticketId:'T1',agent})));
+  assert.throws(()=>make(command('start',{repository:project,ticketId:'T1',agent:'codex',prompt:'extra'})));
+  snapshot([completed]);assert.equal(run('start',{repository:project,ticketId:'T1',agent:'codex'}).r.code,'completed-ticket');
+  snapshot([b],new Date(now-2*3600000).toISOString());assert.equal(run('start',{repository:project,ticketId:'T1',agent:'codex'}).r.code,'stale-ticket');
+  snapshot([b]);assert.equal(requests(),before);
+  // A comment still goes through publication.
+  assert.equal(run('comment',{...target,value:'Another note'}).r.state,'queued');assert.equal(fs.readdirSync(live.publishQueue).length,1);
+  // Progress: fixed fields from the executor's own record, and none of the text an agent wrote.
+  const started=run('start',{repository:project,ticketId:'T1',agent:'codex'}).e.command.id;
+  assert.equal(run('action-status',{actionId:started}).r.job,undefined);
+  const job=store.create({id:randomUUID(),source:'assignment',project:'Example',repository:project,ticketId:'T1',ticketPath,title:'Private title',requestedAgent:'codex'} as any,[started])!;
+  const at=new Date(now).toISOString();
+  job.provider='codex';job.question='Private question?';job.prUrl='https://github.com/'+project+'/pull/7';
+  job.sessions.push({role:'implementation',provider:'codex',model:'m',sessionId:'0199-abc',state:'running',startedAt:at,lastSeenAt:at,lastMessage:'Private message'});
+  store.transition(job,'implementing','Private progress');
+  const progress=run('action-status',{actionId:started}),view=progress.r.job!;
+  assert.deepEqual({...view,updatedAt:''},{state:'implementing',active:true,updatedAt:'',provider:'codex',hasQuestion:true,testsPassed:null,reviewApproved:null,prUrl:job.prUrl,sessions:[{role:'implementation',provider:'codex',sessionId:'0199-abc',state:'running',active:true}]});
+  assert.ok(!JSON.stringify(progress.r).includes('Private'));
+  assert.throws(()=>verifyResult({...progress.r,job:{...view,message:'text'}},progress.e));
+  assert.throws(()=>verifyResult({...progress.r,job:{...view,prUrl:'https://example.com/pull/7'}},progress.e));
+  for(let i=0;i<6;i++)job.sessions.push({...job.sessions[0],role:'review',provider:'devin-cloud-max',sessionId:'s'.repeat(60),state:'completed'});
+  job.prUrl='https://github.com/example/other/pull/7';store.save(job);
+  const many=run('action-status',{actionId:started}).r;
+  assert.equal(many.job!.sessions.length,4);assert.equal(many.job!.prUrl,null);assert.ok(JSON.stringify(many).length<2048);
   assert.equal(applyCommand(envelope,acl,now+2*3600000).state,'expired');
   const responses=new Map<string,Buffer>();let puts=0;let listed:any[]=[first];
   const api:BridgeGitHub={

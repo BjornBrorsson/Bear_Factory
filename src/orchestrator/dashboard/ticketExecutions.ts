@@ -52,6 +52,11 @@ export function readTicketExecutions(directory?: string, now = Date.now()): Tick
     return { configured: true, available: true, invalidRecords: invalid, truncated: sorted.length > MAX_ROWS, rows: sorted.slice(0, MAX_ROWS).map(j => project(j, now)) };
   } catch { return { configured: true, available: false, invalidRecords: 0, truncated: false, rows: [] }; }
 }
+/** The job that took this owner request, if the executor has picked it up. */
+export function findTicketExecution(directory: string, requestId: string, now = Date.now()): TicketExecutionRow | undefined {
+  const job = new TicketJobStore(directory).list().jobs.find(j => j.requestIds.includes(requestId));
+  return job && project(job, now);
+}
 
 export interface ExecutorAgents { repository: string; agents: string[]; }
 const AGENTS_FILE = 'agents.json';
