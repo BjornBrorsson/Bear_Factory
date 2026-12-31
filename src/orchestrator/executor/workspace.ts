@@ -133,6 +133,27 @@ export class JobWorkspace {
     if (!SHA.test(sha) || !/^factory\/[a-z0-9-]+$/.test(branch)) throw new Error('Invalid push target');
     this.git(['push', '-q', this.remote, sha + ':refs/heads/' + branch], { auth: true });
   }
+  /** Fetches a branch a cloud session pushed and returns its commit. */
+  public fetchCloud(branch: string): string {
+    this.git(['fetch', '-q', '--no-tags', this.remote, '+refs/heads/' + branch + ':refs/factory/cloud'], { auth: true });
+    return this.sha('refs/factory/cloud');
+  }
+  public contains(sha: string, ancestor: string): boolean { return this.mergeBaseOf(sha, ancestor) === ancestor; }
+  public mergeBaseOf(a: string, b: string): string { return this.git(['merge-base', a, b], { allowFailure: true }).trim().split('\n')[0]; }
+  /** An empty directory for a session that does not work on local files. */
+  public empty(owner: RunAs): string {
+    const tree = this.tree('work');
+    fs.rmSync(tree, { recursive: true, force: true });
+    fs.mkdirSync(tree, { mode: 0o700 });
+    this.handOver(tree, owner);
+    return tree;
+  }
+  /** Removes the exchange branches of a finished job. Only this job's own names can match. */
+  public removeCloudBranches(branch: string): void {
+    if (!/^factory\/[a-z0-9-]+$/.test(branch)) throw new Error('Invalid branch');
+    const refs = this.git(['ls-remote', '--heads', this.remote, 'refs/heads/' + branch + '-cloud-*'], { auth: true }).split('\n').map(l => l.split('\t')[1]).filter(Boolean);
+    if (refs.length) this.git(['push', '-q', this.remote, ...refs.map(r => ':' + r)], { auth: true });
+  }
   public remove(): void { fs.rmSync(this.root, { recursive: true, force: true }); }
 }
 

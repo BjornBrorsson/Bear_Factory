@@ -6,11 +6,15 @@
   "capacityFile": "/var/lib/factory/capacity.json",
   "capacityMaxAgeMinutes": 30,
   "executionSnapshotFile": "/var/lib/factory-executor/published/executions.json",
-  "startRequests": { "directory": "/var/lib/factory-start-requests", "uid": 2003 },
+  "startRequests": {
+    "directory": "/var/lib/factory-start-requests",
+    "uid": 2003
+  },
   "actionsRoot": "/var/lib/factory/actions",
   "acceptAssignmentsAfter": "2030-01-01T00:00:00Z",
   "maxAttempts": 3,
   "pollSeconds": 30,
+  "maxLocalSessions": 2,
   "providers": [
     {
       "id": "codex",
@@ -33,6 +37,63 @@
       "gid": 2002,
       "capacityName": "Claude Code",
       "maxUsedPercent": 85
+    },
+    {
+      "id": "antigravity",
+      "kind": "antigravity",
+      "executable": "/usr/local/bin/agy",
+      "model": "your-antigravity-model",
+      "home": "/var/lib/agent-antigravity",
+      "uid": 2006,
+      "gid": 2006,
+      "capacityName": "Antigravity",
+      "maxUsedPercent": 85
+    },
+    {
+      "id": "devin-cli-pro",
+      "kind": "devin",
+      "executable": "/usr/local/bin/devin",
+      "model": "your-devin-model",
+      "home": "/var/lib/agent-devin-pro",
+      "uid": 2004,
+      "gid": 2004,
+      "capacityName": "Devin Pro",
+      "maxUsedPercent": 85
+    },
+    {
+      "id": "devin-cli-max",
+      "kind": "devin",
+      "executable": "/usr/local/bin/devin",
+      "model": "your-devin-model",
+      "home": "/var/lib/agent-devin-max",
+      "uid": 2005,
+      "gid": 2005,
+      "capacityName": "Devin Max",
+      "maxUsedPercent": 85
+    },
+    {
+      "id": "devin-cloud-pro",
+      "kind": "devin-cloud",
+      "executable": "/usr/local/bin/devin",
+      "model": "cloud",
+      "home": "/var/lib/agent-devin-pro",
+      "uid": 2004,
+      "gid": 2004,
+      "capacityName": "Devin Pro",
+      "maxUsedPercent": 85,
+      "timeoutMinutes": 180
+    },
+    {
+      "id": "devin-cloud-max",
+      "kind": "devin-cloud",
+      "executable": "/usr/local/bin/devin",
+      "model": "cloud",
+      "home": "/var/lib/agent-devin-max",
+      "uid": 2005,
+      "gid": 2005,
+      "capacityName": "Devin Max",
+      "maxUsedPercent": 85,
+      "timeoutMinutes": 180
     }
   ],
   "projects": [
@@ -44,7 +105,12 @@
       "credentialFile": "/etc/factory-executor/example.token",
       "providers": [
         "codex",
-        "claude-code"
+        "claude-code",
+        "antigravity",
+        "devin-cli-pro",
+        "devin-cli-max",
+        "devin-cloud-pro",
+        "devin-cloud-max"
       ],
       "autoStart": false,
       "merge": "owner",

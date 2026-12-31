@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { DirectTicketLaneConfig, validateDirectTicketLane } from '../dashboard/directTicketLane';
 import { PASSED_SETTINGS, SessionProvider } from './providerSession';
+import { PROVIDER_KINDS } from './sessionEvents';
 import type { RunAs } from './workspace';
 
 export interface ExecutorProject {
@@ -51,6 +52,8 @@ export interface ExecutorConfig {
   claimUnroutedAuto?: boolean;
   maxAttempts?: number;
   pollSeconds?: number;
+  /** Agent processes on this machine at the same time; others wait their turn. Cloud sessions do not count. */
+  maxLocalSessions?: number;
   /** Account for project commands. Defaults to the account of the implementing provider. */
   commandRunner?: RunAs;
   commitAuthor?: { name: string; email: string };
@@ -72,15 +75,16 @@ export function validateExecutorConfig(c: ExecutorConfig, runningAsRoot = proces
   check(c.startRequests === undefined || absolute(c.startRequests.directory) && ![c.jobDirectory, c.workRoot, c.actionsRoot].includes(c.startRequests.directory) && Number.isSafeInteger(c.startRequests.uid) && c.startRequests.uid >= 0, 'startRequests');
   check(c.jobDirectory !== c.workRoot, 'jobDirectory and workRoot must differ');
   check(typeof c.acceptAssignmentsAfter === 'string' && Number.isFinite(Date.parse(c.acceptAssignmentsAfter)), 'acceptAssignmentsAfter');
-  check(range(c.capacityMaxAgeMinutes, 1, 1440) && range(c.maxAttempts, 1, 10) && range(c.pollSeconds, 5, 3600), 'limits');
+  check(range(c.capacityMaxAgeMinutes, 1, 1440) && range(c.maxAttempts, 1, 10) && range(c.pollSeconds, 5, 3600) && range(c.maxLocalSessions, 1, 20), 'limits');
   if (c.directLane) validateDirectTicketLane(c.directLane);
   if (c.commitAuthor) check(text(c.commitAuthor.name) && text(c.commitAuthor.email), 'commitAuthor');
   if (c.commandRunner) check(absolute(c.commandRunner.home) && id(c.commandRunner.uid) && id(c.commandRunner.gid) && (!runningAsRoot || c.commandRunner.uid), 'commandRunner');
   check(Array.isArray(c.providers) && c.providers.length && new Set(c.providers.map(p => p.id)).size === c.providers.length, 'providers');
   for (const p of c.providers) {
-    check(/^[a-z0-9-]{1,40}$/.test(p.id) && (p.kind === 'codex' || p.kind === 'claude') && absolute(p.executable) && absolute(p.home) && text(p.model) && text(p.capacityName), 'provider ' + p.id);
+    check(/^[a-z0-9-]{1,40}$/.test(p.id) && PROVIDER_KINDS.includes(p.kind) && absolute(p.executable) && absolute(p.home) && text(p.model) && text(p.capacityName), 'provider ' + p.id);
     check(id(p.uid) && id(p.gid) && range(p.maxUsedPercent, 0, 100) && range(p.timeoutMinutes, 1, 600), 'provider ' + p.id);
     check(p.extraArgs === undefined || Array.isArray(p.extraArgs) && p.extraArgs.every(a => typeof a === 'string'), 'provider arguments');
+    check(p.sessionOptions === undefined || p.kind.startsWith('devin') && Object.entries(p.sessionOptions).every(([k, v]) => /^[a-z_]{1,40}$/.test(k) && k !== 'repos' && text(v)), 'sessionOptions of ' + p.id);
     check(p.environment === undefined || Object.entries(p.environment).every(([k, v]) => PASSED_SETTINGS.includes(k) && text(v, 1000)), 'environment of ' + p.id);
     // An agent must never share the executor's account, which can read repository credentials.
     check(!runningAsRoot || p.uid !== undefined && p.gid !== undefined, 'provider ' + p.id + ' needs its own uid and gid');
@@ -91,6 +95,8 @@ export function validateExecutorConfig(c: ExecutorConfig, runningAsRoot = proces
     check(text(p.name) && /^[\w.-]+\/[\w.-]+$/.test(p.repository) && Number.isSafeInteger(p.repositoryId) && absolute(p.credentialFile), 'project ' + p.name);
     check(typeof p.ticketRoot === 'string' && p.ticketRoot.split('/').every(s => /^[\w .-]+$/.test(s) && !s.startsWith('.')), 'ticketRoot of ' + p.name);
     check(Array.isArray(p.providers) && p.providers.length && p.providers.every(x => c.providers.some(y => y.id === x)), 'providers of ' + p.name);
+    // A cloud session works on its own clone and pushes a branch, so it cannot review an unpublished change.
+    check(p.providers.some(x => c.providers.find(y => y.id === x)!.kind !== 'devin-cloud'), p.name + ' needs a local provider for reviews');
     check(p.merge === 'auto' || p.merge === 'owner', 'merge policy of ' + p.name);
     check(p.mergeMethod === undefined || ['squash', 'merge', 'rebase'].includes(p.mergeMethod), 'mergeMethod of ' + p.name);
     check(commands(p.setup) && commands(p.verify) && (p.requiredChecks === undefined || Array.isArray(p.requiredChecks) && p.requiredChecks.every(x => text(x))), 'checks of ' + p.name);

@@ -68,6 +68,9 @@ export interface TicketJob {
   /** Provider whose account owns the current work tree. */
   workTree?: string;
   mergeSummary?: string;
+  /** Branch a cloud session pushes to, and the commit it was given to start from. */
+  cloudBranch?: string;
+  cloudFrom?: string;
   createdAt: string;
   updatedAt: string;
   branch: string;

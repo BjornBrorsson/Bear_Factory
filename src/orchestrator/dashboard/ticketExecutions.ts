@@ -1,3 +1,4 @@
+import * as path from 'path';
 import * as fs from 'fs';
 import { randomUUID } from 'crypto';
 import { ACTIVE_STATES, JobState, TicketJob, TicketJobStore } from '../executor/jobStore';
@@ -50,6 +51,24 @@ export function readTicketExecutions(directory?: string, now = Date.now()): Tick
     const sorted = jobs.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return { configured: true, available: true, invalidRecords: invalid, truncated: sorted.length > MAX_ROWS, rows: sorted.slice(0, MAX_ROWS).map(j => project(j, now)) };
   } catch { return { configured: true, available: false, invalidRecords: 0, truncated: false, rows: [] }; }
+}
+
+export interface ExecutorAgents { repository: string; agents: string[]; }
+const AGENTS_FILE = 'agents.json';
+/** The agents the executor can start for each project. */
+export function publishExecutorAgents(directory: string, projects: ExecutorAgents[]): void {
+  const file = path.join(directory, AGENTS_FILE), temp = file + '.' + randomUUID() + '.tmp';
+  fs.writeFileSync(temp, JSON.stringify({ schemaVersion: 1, projects }), { flag: 'wx', mode: 0o640 });
+  fs.renameSync(temp, file);
+}
+/** Empty when no executor serves the project. */
+export function readExecutorAgents(directory: string | undefined, repository: string): string[] {
+  if (!directory) return [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(directory, AGENTS_FILE), 'utf8'));
+    const agents = raw.schemaVersion === 1 && raw.projects.find((p: ExecutorAgents) => p.repository.toLowerCase() === repository.toLowerCase())?.agents;
+    return Array.isArray(agents) ? agents.filter(a => typeof a === 'string' && /^[a-z0-9-]{1,40}$/.test(a)) : [];
+  } catch { return []; }
 }
 
 export const EXECUTION_SNAPSHOT_MAX_BYTES = 512 * 1024;

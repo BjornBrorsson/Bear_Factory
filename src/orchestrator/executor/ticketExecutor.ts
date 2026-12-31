@@ -5,11 +5,11 @@ import { creative, human, secretLike, sensitive } from '../dashboard/jobIntake';
 import { readPortfolioSnapshot } from '../dashboard/portfolioSnapshot';
 import { TicketActionStore, TicketActionView } from '../dashboard/ticketActions';
 import { credential, github, GitHubError, GitHubRequest } from '../dashboard/ticketPublisher';
-import { publishTicketExecutions } from '../dashboard/ticketExecutions';
+import { publishExecutorAgents, publishTicketExecutions } from '../dashboard/ticketExecutions';
 import { checkCapacity } from './capacityGate';
 import type { ExecutorConfig, ExecutorProject } from './config';
 import { ACTIVE_STATES, isTerminal, JobSession, JobState, TicketJob, TicketJobStore } from './jobStore';
-import { implementationPrompt, PromptInput, reviewPrompt } from './prompts';
+import { cloudPrompt, implementationPrompt, PromptInput, reviewPrompt } from './prompts';
 import { finalJson, killGroup, processStart, runProviderSession, SessionProvider, SessionResult } from './providerSession';
 import { COMPLETED, completeTicket, findTicket, FoundTicket, unfinishedDependencies } from './ticketChange';
 import { readStartRequests, removeStartRequest, StartRequest } from './startRequests';
@@ -41,6 +41,8 @@ export class TicketExecutor {
   private readonly providerQueue = new Map<string, Promise<void>>();
   private readonly abort = new AbortController();
   private lock?: number;
+  private localSessions = 0;
+  private readonly waiting: (() => void)[] = [];
 
   constructor(private readonly config: ExecutorConfig, private readonly dependencies: ExecutorDependencies = {}) {
     this.store = new TicketJobStore(config.jobDirectory);
@@ -65,6 +67,8 @@ export class TicketExecutor {
       fs.unlinkSync(file);
     }
     this.lock = fs.openSync(file, 'wx', 0o640);
+    // The dashboard offers exactly the agents each project is configured for.
+    publishExecutorAgents(this.config.jobDirectory, this.config.projects.map(p => ({ repository: p.repository, agents: p.providers })));
     fs.writeSync(this.lock, process.pid + ' ' + (processStart(process.pid) || ''));
     for (const job of this.store.list().jobs) {
       // Work from failed and blocked jobs stays available for inspection for two weeks.
@@ -222,7 +226,7 @@ export class TicketExecutor {
         this.dependencies.remote?.(project.repository) || 'https://github.com/' + project.repository + '.git', token,
         this.config.commitAuthor || { name: 'Factory executor', email: 'factory-executor@localhost' });
       const run = new JobRun(job, project, workspace, query);
-      if (job.state === 'needs-owner') { await this.followPullRequest(run); return; }
+      if (job.state === 'needs-owner') { await this.followPullRequest(run); this.tidy(run); return; }
       while (!isTerminal(job) && job.next !== 'ci') {
         if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
         if (job.next === 'implement') await this.implement(run);
@@ -231,6 +235,7 @@ export class TicketExecutor {
         else await this.publish(run);
       }
       if (!isTerminal(job)) await this.followPullRequest(run);
+      this.tidy(run);
     } catch (e) {
       if (e instanceof Stop) {
         job.errors = 0;
@@ -253,6 +258,11 @@ export class TicketExecutor {
     if (job.state === 'completed') new JobWorkspace(path.join(this.config.workRoot, job.id), '', undefined, { name: '', email: '' }).remove();
   }
 
+  private tidy(run: JobRun): void {
+    if (run.job.state !== 'completed' || !run.job.cloudBranch) return;
+    try { run.workspace.removeCloudBranches(run.job.branch); }
+    catch (e) { this.log('Job ' + run.job.id + ': its cloud branches remain: ' + message(e)); }
+  }
   private loadTicket(run: JobRun, sha: string): { found: FoundTicket; files: string[]; prompt: PromptInput } {
     const { job, project, workspace } = run;
     const files = workspace.list(sha, project.ticketRoot).filter(f => f.endsWith('.md'));
@@ -303,19 +313,21 @@ export class TicketExecutor {
   }
   /** A different provider reviews when one is available; otherwise a new session of the same one. */
   private reviewer(job: TicketJob, project: ExecutorProject): SessionProvider {
-    const all = this.candidates(project), order = [...all.filter(p => p.id !== job.provider), ...all.filter(p => p.id === job.provider)];
+    const all = this.candidates(project).filter(p => p.kind !== 'devin-cloud'), order = [...all.filter(p => p.id !== job.provider), ...all.filter(p => p.id === job.provider)];
     const found = order.find(p => this.capacity(p).allowed);
     if (!found) throw new Stop('paused', 'The change is ready for review, but no approved agent has confirmed included usage.', WAIT_MINUTES);
     return found;
   }
   private async session(job: TicketJob, provider: SessionProvider, role: JobSession['role'], cwd: string, prompt: string, resume?: string): Promise<{ result: SessionResult; record: JobSession }> {
     if (job.sessions.length >= MAX_SESSIONS) throw new Stop('failed', 'The job reached its limit of ' + MAX_SESSIONS + ' sessions.');
-    // One session per provider at a time, so two jobs cannot both spend the last of an allowance.
-    const previous = this.providerQueue.get(provider.id) || Promise.resolve();
+    // One session per allowance at a time, so two jobs cannot both spend the last of an allowance.
+    const previous = this.providerQueue.get(provider.capacityName) || Promise.resolve();
     let release!: () => void;
     const slot = new Promise<void>(r => { release = r; });
-    this.providerQueue.set(provider.id, previous.then(() => slot));
+    this.providerQueue.set(provider.capacityName, previous.then(() => slot));
     await previous;
+    const local = provider.kind !== 'devin-cloud';
+    if (local) await this.takeSlot();
     try {
       if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
       const usageBefore = this.capacity(provider);
@@ -329,7 +341,7 @@ export class TicketExecutor {
       const timer = setInterval(beat, HEARTBEAT_MS);
       let result: SessionResult;
       try {
-        result = await runProviderSession({ provider, cwd, prompt, access: role === 'review' ? 'read-only' : 'write', resumeSessionId: resume },
+        result = await runProviderSession({ provider, cwd, prompt, access: role === 'review' ? 'read-only' : 'write', resumeSessionId: resume, repository: job.repository },
           pid => { record.pid = pid; record.processStart = processStart(pid); this.store.save(job); },
           progress => {
             const first = !record.sessionId && !!progress.sessionId;
@@ -347,7 +359,15 @@ export class TicketExecutor {
       if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
       if (result.limitReached) throw new Stop('paused', provider.id + ' reached its included usage limit during the session.', WAIT_MINUTES * 3);
       return { result, record };
-    } finally { release(); }
+    } finally { if (local) this.freeSlot(); release(); }
+  }
+  private async takeSlot(): Promise<void> {
+    if (this.localSessions < (this.config.maxLocalSessions ?? 2)) { this.localSessions++; return; }
+    await new Promise<void>(resolve => this.waiting.push(resolve)); // The slot is handed over, not freed.
+  }
+  private freeSlot(): void {
+    const next = this.waiting.shift();
+    if (next) next(); else this.localSessions--;
   }
   /** The snapshot refreshes on its own schedule; only a reading taken after the session counts. */
   private recordUsageAfter(job: TicketJob): void {
@@ -382,17 +402,30 @@ export class TicketExecutor {
     const owner: RunAs = provider;
     const previous = [...job.sessions].reverse().find(s => s.role === 'implementation');
     const resume = previous?.provider === provider.id && previous.sessionId && previous.state !== 'failed' ? previous.sessionId : undefined;
-    const keep = !!resume && job.workTree === provider.id && fs.existsSync(workspace.tree('work'));
+    const cloud = provider.kind === 'devin-cloud';
+    const keep = !cloud && !!resume && job.workTree === provider.id && fs.existsSync(workspace.tree('work'));
     let conflicts: string[] = [];
     if (job.mergeParent) {
       conflicts = workspace.mergeBase(job.headSha!, job.mergeParent, project.ticketRoot, owner);
       prompt.feedback = 'The default branch changed the same code. Resolve the conflict markers in these files, keeping both intentions:\n' + conflicts.join('\n') + (job.feedback ? '\n\n' + job.feedback : '');
-    } else if (!keep) {
+    } else if (!keep && !cloud) {
       const tree = workspace.materialize(job.headSha || base, 'work', owner);
       await this.commands(job, project, 'setup', tree, owner);
     }
-    job.workTree = provider.id;
-    const { result, record } = await this.session(job, provider, 'implementation', workspace.tree('work'), implementationPrompt(prompt, !!resume), resume);
+    let text = implementationPrompt(prompt, !!resume);
+    if (cloud) {
+      const from = job.headSha || job.cloudFrom && resume && job.cloudFrom || base;
+      // A resumed session keeps its branch until the executor has taken the work over into a commit.
+      if (!resume || !job.cloudBranch || job.cloudFrom !== from) {
+        job.cloudBranch = job.branch + '-cloud-' + (job.sessions.length + 1);
+        job.cloudFrom = from;
+        workspace.push(from, job.cloudBranch);
+      }
+      workspace.empty(owner);
+      text = cloudPrompt(prompt, { repository: project.repository, branch: job.cloudBranch, from, baseBranch: job.baseBranch!, merge: job.mergeParent }, !!resume);
+    }
+    job.workTree = cloud ? undefined : provider.id;
+    const { result, record } = await this.session(job, provider, 'implementation', workspace.tree('work'), text, resume);
     job.attempts++;
     if (!result.ok) {
       this.store.transition(job, 'interrupted', 'The session failed: ' + result.error);
@@ -405,7 +438,23 @@ export class TicketExecutor {
     if (answer.status === 'blocked') throw new Stop('blocked', summary || 'The agent could not do the work.');
     delete job.feedback;
     record.lastMessage = summary;
-    this.commit(run, found, files, summary, conflicts);
+    if (cloud && !this.takeCloudWork(run)) return;
+    // The cloud session may have brought in a newer default branch, and with it a newer ticket.
+    const current = cloud ? this.loadTicket(run, job.baseSha!) : { found, files };
+    this.commit(run, current.found, current.files, summary, conflicts);
+  }
+  /** Copies the pushed branch into the work tree. Everything after this is the same as for a local session. */
+  private takeCloudWork(run: JobRun): boolean {
+    const { job, workspace } = run, from = job.cloudFrom!, tip = workspace.fetchCloud(job.cloudBranch!);
+    const again = (why: string) => { job.feedback = why; this.store.save(job); return false; };
+    if (tip === from) return again('Nothing was pushed to ' + job.cloudBranch + '. Commit your work and push it to that branch.');
+    if (!workspace.contains(tip, from)) return again('The branch ' + job.cloudBranch + ' no longer contains commit ' + from + '. Put your work on top of that commit and push without force.');
+    if (job.mergeParent && !workspace.contains(tip, job.mergeParent)) return again('The branch ' + job.cloudBranch + ' does not contain commit ' + job.mergeParent + '. Merge it and push again.');
+    const base = workspace.mergeBaseOf(workspace.fetchBase(job.baseBranch!), tip);
+    if (base !== job.baseSha && job.headSha) job.mergeParent = base;
+    job.baseSha = base;
+    workspace.materialize(tip, 'work', {} as RunAs);
+    return true;
   }
   private commit(run: JobRun, found: FoundTicket, files: string[], summary: string, conflicts: string[]): void {
     const { job, project, workspace } = run, base = job.baseSha!;

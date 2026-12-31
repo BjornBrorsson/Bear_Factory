@@ -6,11 +6,14 @@ import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { ExecutorConfig, validateExecutorConfig } from './config';
 import { TicketJob, TicketJobStore } from './jobStore';
-import { SessionEventReader, sessionArgs, finalJson, processStart } from './providerSession';
+import { sessionArgs, finalJson, processStart } from './providerSession';
+import { AcpReader, permits } from './acpSession';
+import { SessionEventReader } from './sessionEvents';
 import { writeStartRequest } from './startRequests';
 import { TicketExecutor } from './ticketExecutor';
+import { TicketActionStore } from '../dashboard/ticketActions';
 import { GitHubError } from '../dashboard/ticketPublisher';
-import { readTicketExecutions } from '../dashboard/ticketExecutions';
+import { readExecutorAgents, readTicketExecutions } from '../dashboard/ticketExecutions';
 
 /**
  * Exercises the executor against a real local Git remote and scripted CLIs that
@@ -34,6 +37,47 @@ else{const text='Finished. '+JSON.stringify(step.answer||{status:'done',summary:
 if(codex){out({type:'item.completed',item:{type:'agent_message',text}});out({type:'turn.completed',usage:{input_tokens:10,output_tokens:5}});}
 else{out({type:'assistant',session_id:id,message:{content:[{type:'text',text}]}});out({type:'result',subtype:'success',is_error:false,session_id:id,result:text,usage:{input_tokens:7,output_tokens:3}});}}
 `;
+/** Speaks the newline-delimited JSON of `agy` and of `devin acp`, as recorded from real runs. */
+const FAKE_AGENT = `#!/usr/bin/env node
+const fs=require('fs'),path=require('path'),cp=require('child_process'),readline=require('readline');
+const dir=path.dirname(process.argv[1]),args=process.argv.slice(2),agy=path.basename(process.argv[1])==='agy',cloud=args.includes('--cloud');
+const out=e=>console.log(JSON.stringify(e));
+const next=()=>{const plan=path.join(dir,'plan.json'),steps=JSON.parse(fs.readFileSync(plan,'utf8')),step=steps.shift()||{};fs.writeFileSync(plan,JSON.stringify(steps));return step};
+const record=(prompt,id,extra)=>fs.appendFileSync(path.join(dir,'calls.jsonl'),JSON.stringify({args,prompt,id,cloud,files:fs.readdirSync('.'),...extra})+'\\n');
+const write=(root,files)=>{for(const [f,c] of Object.entries(files||{})){const p=path.join(root,f);fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,c)}};
+const answer=step=>'Finished. '+JSON.stringify(step.answer||{status:'done',summary:'Changed the value.'});
+const input=readline.createInterface({input:process.stdin});
+if(agy)input.once('line',line=>{
+ const at=args.indexOf('--conversation'),id=at>=0?args[at+1]:'conversation-1',step=next();record(JSON.parse(line).message.content,id);
+ out({event:'init',conversation_id:id,init:{}});write('.',step.write);
+ out({event:'step_update',step_update:{conversation_id:id,step_index:1,state:'ACTIVE',step_type:'agent_response',text_delta:'x'}});
+ out({event:'result',result:{conversation_id:id,status:step.limit?'ERROR':'SUCCESS',error:step.limit?'Quota exhausted':undefined,response:answer(step),usage:{input_tokens:4,output_tokens:2}}});
+});
+else{
+ let id='amber-fox',chosen={},waiting=null;const options=()=>[{id:'repos',currentValue:chosen.repos||'',options:[{value:'repo-1',name:'Example/Demo'}]},{id:'devin_version',currentValue:chosen.devin_version||'costly'}];
+ const update=u=>out({jsonrpc:'2.0',method:'session/update',params:{sessionId:id,update:u}}),say=text=>update({sessionUpdate:'agent_message_chunk',content:{type:'text',text}});
+ input.on('line',line=>{const m=JSON.parse(line),reply=result=>out({jsonrpc:'2.0',id:m.id,result});
+  if(m.method==='initialize')reply({protocolVersion:1,agentCapabilities:{loadSession:true}});
+  else if(m.method==='session/new')reply({sessionId:id,configOptions:options()});
+  else if(m.method==='session/load'){id=m.params.sessionId;say('Old answer {"status":"blocked"}');reply({configOptions:options()});}
+  else if(m.method==='session/set_config_option'){chosen[m.params.configId]=m.params.value;reply({configOptions:options()});}
+  else if(m.method==='session/set_mode'){chosen.mode=m.params.modeId;reply({});}
+  else if(m.method==='session/prompt'){
+   const step=next(),prompt=m.params.prompt[0].text;record(prompt,id,{chosen});
+   const finish=()=>{
+    if(step.limit)return out({jsonrpc:'2.0',id:m.id,error:{code:-1,message:'Internal error',data:'You are out of quota.'}});
+    if(cloud&&step.write){const branch=/existing branch (\\S+)\\./.exec(prompt)[1],merge=/Merge commit (\\S+) /.exec(prompt),clone=fs.mkdtempSync(path.join(dir,'clone-')),git=(...a)=>cp.spawnSync('git',['-c','user.name=c','-c','user.email=c@localhost',...a],{cwd:clone});
+     git('clone','-q','-b',branch,fs.readFileSync(path.join(dir,'remote.txt'),'utf8'),'.');if(step.newerBase)git('merge','-q','origin/main');if(merge)git('merge',merge[1]);write(clone,step.write);git('add','-A');git('commit','-q','-m','cloud');git('push','-q','origin',step.elsewhere?'HEAD:refs/heads/elsewhere':'HEAD');}
+    else write('.',step.write);
+    say('Thinking. ');update({sessionUpdate:'tool_call',toolCallId:'t'});if(!cloud)say(answer(step));
+    reply({stopReason:'end_turn',usage:{inputTokens:9,outputTokens:3}});if(cloud)setTimeout(()=>{update({sessionUpdate:'session_info_update',_meta:{'cognition.ai/statusEnum':'blocked','cognition.ai/everythingDone':true}});say(answer(step))},100);
+   };
+   if(step.ask){waiting={ask:[...step.ask],finish};out({jsonrpc:'2.0',id:'p0',method:'session/request_permission',params:{sessionId:id,toolCall:{_meta:{'cognition.ai/permissionRule':step.ask[0]}},options:[{optionId:'session',kind:'allow_always'},{optionId:'yes',kind:'allow_once'},{optionId:'no',kind:'reject_once'}]}});}
+   else finish();
+  }else if(m.id==='p0'){fs.appendFileSync(path.join(dir,'permissions.txt'),m.result.outcome.optionId);waiting.finish();}
+ });
+}
+`;
 const ticket = (id: string, title: string, extra = '', rows = '') => '# ' + id + ' - ' + title + '\n\n| Field | Value |\n|-------|-------|\n| **Status** | Ready |\n| **Assignee** | — |\n' + rows + '\n## Summary\n\nThe value must be two.\n' + extra + '\n## Acceptance Criteria\n\n- [ ] value.txt contains 2\n';
 const APPROVE = { answer: { approved: true, findings: [] } };
 const FIX = { write: { 'value.txt': '2\n' } };
@@ -56,6 +100,8 @@ class World {
   constructor(files: Record<string, string>, objectFormat = 'sha1') {
     fs.mkdirSync(this.bin);
     for (const name of ['codex', 'claude']) fs.writeFileSync(path.join(this.bin, name), FAKE_CLI, { mode: 0o755 });
+    for (const name of ['agy', 'devin']) fs.writeFileSync(path.join(this.bin, name), FAKE_AGENT, { mode: 0o755 });
+    fs.writeFileSync(path.join(this.bin, 'remote.txt'), this.remote);
     this.plan();
     cp.execFileSync('git', ['init', '-q', '--bare', '--object-format=' + objectFormat, '-b', 'main', this.remote]);
     cp.execFileSync('git', ['clone', '-q', this.remote, this.seed], { stdio: 'ignore' });
@@ -74,6 +120,15 @@ class World {
     };
     this.writeCapacity();
     this.snapshot([]);
+  }
+  /** Adds one of the ACP or Antigravity providers to the project. */
+  public connect(id: string, kind: 'antigravity' | 'devin' | 'devin-cloud', more: object = {}): void {
+    const capacityName = kind === 'antigravity' ? 'Antigravity' : 'Devin Pro';
+    this.capacity[capacityName] = 10;
+    this.writeCapacity();
+    this.config.providers.push({ ...this.config.providers[0], id, kind, capacityName, executable: path.join(this.bin, kind === 'antigravity' ? 'agy' : 'devin'), ...more });
+    this.config.projects[0].providers.push(id);
+    validateExecutorConfig(this.config, false);
   }
   public plan(...steps: any[]): void { fs.writeFileSync(path.join(this.bin, 'plan.json'), JSON.stringify(steps)); }
   public calls(): any[] { const f = path.join(this.bin, 'calls.jsonl'); return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').map(l => JSON.parse(l)) : []; }
@@ -395,6 +450,94 @@ inWorld('a start request from the API runs once and settles earlier assignments'
   await w.run();
   assert.equal(w.jobs().length, 1);
 });
+for (const kind of ['antigravity', 'devin'] as const) inWorld(kind + ' implements, resumes its session and reviews', basic, async w => {
+  w.connect('agent', kind);
+  w.config.projects[0].providers = ['agent'];
+  w.action('assign', 'agent', PATH);
+  w.plan({ write: { 'value.txt': '3\n' } }, FIX, APPROVE);
+  const job = await w.run();
+  assert.equal(job.state, 'completed', job.message);
+  const c = w.calls();
+  assert.ok(c[1].id === c[0].id && c[1].prompt.includes('exit code 1'));
+  assert.ok(job.sessions.every(s => s.provider === 'agent' && s.sessionId && s.usage?.inputTokens));
+  assert.equal(job.sessions[0].lastMessage, 'Changed the value.');
+  if (kind === 'devin') assert.equal(c[2].chosen.mode, 'ask');
+  else assert.ok(!c[2].args.includes('--dangerously-skip-permissions') && c[2].args.includes('{"useG1Credits":false}'));
+});
+inWorld('a used-up Devin or Antigravity allowance pauses the job', basic, async w => {
+  w.connect('agy', 'antigravity');
+  w.connect('devin', 'devin');
+  for (const agent of ['agy', 'devin']) {
+    w.action('assign', agent, PATH);
+    w.plan({ limit: true });
+    const job = await w.run();
+    assert.equal(job.state, 'paused', job.message);
+    assert.match(job.message, new RegExp(agent + ' reached its included usage limit'));
+  }
+});
+inWorld('a cloud session works on its own branch and gets the same checks', basic, async w => {
+  w.connect('cloud', 'devin-cloud', { sessionOptions: { devin_version: 'included' } });
+  w.config.projects[0].providers = ['cloud', 'codex'];
+  w.action('assign', 'cloud', PATH);
+  w.push({ 'other.txt': 'b\n' });
+  w.plan({}, { write: { 'value.txt': '3\n', 'Tickets/Ready/DEM-2_value.md': 'forged' } }, FIX, APPROVE);
+  const job = await w.run();
+  assert.equal(job.state, 'completed', job.message);
+  const c = w.calls();
+  assert.deepEqual(c.map(x => !!x.cloud), [true, true, true, false]); // The review never runs in the cloud.
+  assert.deepEqual(c[0].chosen, { repos: 'repo-1', devin_version: 'included' });
+  assert.ok(c[1].prompt.includes('Nothing was pushed') && c[2].prompt.includes('exit code 1') && c[2].id === c[0].id);
+  assert.deepEqual(c[0].files, []);
+  assert.equal(w.git('show', 'main:value.txt'), '2');
+  assert.match(w.git('show', 'main:Tickets/Completed/DEM-2_value.md'), /Status\*\* \| Done/);
+  assert.equal(w.git('for-each-ref', '--format=%(refname)', 'refs/heads/factory').includes('-cloud-'), false);
+});
+inWorld('a cloud session may start from a newer default branch and resolves conflicts', basic, async w => {
+  w.connect('cloud', 'devin-cloud');
+  w.config.projects[0].requiredChecks = ['build'];
+  w.action('assign', 'cloud', PATH);
+  w.plan(FIX, APPROVE);
+  await w.run();
+  w.push({ 'value.txt': '7\n' });
+  w.checks = [{ name: 'build', status: 'completed', conclusion: 'success' }];
+  w.mergeableState = 'dirty';
+  await w.run();
+  w.push({ 'other.txt': 'late\n' });
+  w.mergeableState = 'clean';
+  w.plan({ newerBase: true, write: { 'value.txt': '2 7\n' } }, APPROVE);
+  const job = await w.run(2);
+  assert.equal(job.state, 'completed', job.message);
+  assert.ok(w.calls()[2].prompt.includes('Merge commit'));
+  assert.equal(w.git('show', 'main:value.txt'), '2 7');
+  assert.equal(w.git('show', 'main:other.txt'), 'late');
+});
+inWorld('agents that share an allowance or the machine take turns', { ...basic, 'Tickets/Ready/DEM-4_b.md': ticket('DEM-4', 'Other') }, async w => {
+  w.connect('devin', 'devin');
+  w.config.maxLocalSessions = 1;
+  w.action('assign', 'devin', PATH);
+  w.action('assign', 'codex', 'Tickets/Ready/DEM-4_b.md');
+  w.plan(FIX, FIX, APPROVE, APPROVE);
+  await w.run(3);
+  const spans = w.jobs().flatMap(j => j.sessions).map(s => [Date.parse(s.startedAt), Date.parse(s.finishedAt!)]).sort((a, b) => a[0] - b[0]);
+  assert.ok(spans.length >= 4 && spans.every((s, i) => !i || s[0] >= spans[i - 1][1]), JSON.stringify(spans));
+});
+inWorld('the dashboard learns which agents each project has', basic, async w => {
+  w.connect('devin', 'devin');
+  await w.run();
+  assert.deepEqual(readExecutorAgents(w.config.jobDirectory, 'Example/Demo'), ['codex', 'claude-code', 'devin']);
+  assert.deepEqual(readExecutorAgents(w.config.jobDirectory, 'example/other'), []);
+  // An assignment goes straight to the executor: nothing is published to the ticket, and the older Auto router never sees it.
+  const store = new TicketActionStore(w.config.actionsRoot, undefined, undefined, r => readExecutorAgents(w.config.jobDirectory, r));
+  const detail: any = { repository: 'example/demo', ticketPath: PATH, blobSha: 'a'.repeat(40) };
+  assert.throws(() => store.request('assign', 'Demo', 't', detail, { requestId: randomUUID(), value: 'antigravity' }), /Unregistered/);
+  const requestId = randomUUID(), saved = store.request('assign', 'Demo', 't', detail, { requestId, value: 'auto' });
+  assert.deepEqual([saved.value, store.status(requestId)?.state], ['orchestrator', 'with-dispatcher']);
+  assert.deepEqual(store.request('assign', 'Demo', 't', detail, { requestId, value: 'auto' }), saved);
+  w.plan(FIX, APPROVE);
+  const job = await w.run();
+  assert.deepEqual([job.id, job.requestedAgent, job.state], [requestId, 'auto', 'completed']);
+  assert.throws(() => store.request('assign', 'Other', 't', { ...detail, repository: 'example/other' }, { requestId: randomUUID(), value: 'codex' }), /Publisher not available/);
+});
 inWorld('a public repository needs explicit permission', basic, async w => {
   w.repository.private = false;
   w.action('assign', 'codex', PATH);
@@ -446,6 +589,40 @@ test('event streams report identity, overage and failure', () => {
   assert.equal(codex.limitReached, false);
   assert.deepEqual(finalJson('a {"x":1} b {"approved":false,"findings":["{"]}'), { approved: false, findings: ['{'] });
   assert.equal(finalJson('none'), undefined);
+});
+test('Devin permission requests stay inside the workspace', () => {
+  const allowed = (rule: unknown, access: 'write' | 'read-only' = 'write') => permits(rule, access, '/srv/work/a', '/var/lib/agent');
+  for (const rule of ['Write(/srv/work/a)', 'Write(/srv/work/a/src/**)', 'Write(src/x)', 'Write(/tmp/x)', 'Exec(npm test)', 'Read(/usr/share/doc)']) assert.ok(allowed(rule), rule);
+  for (const rule of ['Write(/srv/work/ab)', 'Write(/srv/work/a/../b)', 'Write(~/)', 'Write(~/.bashrc)', 'Write()', 'Write', 'Read(~/.local/share/devin)', 'Read(/var/lib)', 'mcp__x__y', undefined, '']) assert.ok(!allowed(rule), String(rule));
+  assert.ok(!allowed('Exec(ls)', 'read-only'));
+});
+test('an ACP session refuses a wrong model and never widens permissions', () => {
+  const turn: any = { provider: { kind: 'devin-cloud', home: '/h', sessionOptions: { devin_version: 'included' } }, access: 'write', cwd: '/w', prompt: 'p', repository: 'a/b' };
+  const start = (options: any[]) => { const r = new AcpReader(turn); r.begin(); r.handle('{"id":1,"result":{"protocolVersion":1}}'); return { r, out: r.handle(JSON.stringify({ id: 2, result: { sessionId: 'big-cat', configOptions: options } })) }; };
+  assert.match(String(start([]).r.error), /no repository choice/);
+  assert.match(String(start([{ id: 'repos', currentValue: '', options: [{ value: 'a/other', name: 'a/other' }] }]).r.error), /cannot reach/);
+  const { r, out } = start([{ id: 'repos', currentValue: '', options: [{ value: 'a/b', name: 'a/b' }] }, { id: 'devin_version', currentValue: 'costly' }]);
+  assert.deepEqual(out[0].params, { sessionId: 'big-cat', configId: 'repos', value: 'a/b' });
+  r.handle(JSON.stringify({ id: 3, result: { configOptions: [{ id: 'repos', currentValue: 'a/other' }] } }));
+  assert.match(String(r.error), /did not accept repos/);
+  const only = r.handle(JSON.stringify({ id: 'x', method: 'session/request_permission', params: { toolCall: { _meta: { 'cognition.ai/permissionRule': 'Write(/w/f)' } }, options: [{ optionId: 'all', kind: 'allow_always' }] } }));
+  assert.deepEqual(only[0].result, { outcome: { outcome: 'cancelled' } });
+});
+test('a cloud turn ends when the work has settled and stops at paid overage', () => {
+  const r = new AcpReader({ provider: { kind: 'devin-cloud', home: '/h' }, access: 'write', cwd: '/w', prompt: 'p', repository: 'a/b' } as any);
+  r.begin();
+  r.handle('{"id":1,"result":{"protocolVersion":1}}');
+  r.handle('{"id":2,"result":{"sessionId":"devin-1","configOptions":[{"id":"repos","currentValue":"a/b","options":[{"value":"a/b"}]}]}}');
+  const update = (u: object, meta?: object) => r.handle(JSON.stringify({ method: 'session/update', params: { sessionId: 'devin-1', update: u, _meta: meta } }));
+  const status = (statusEnum: string) => update({ sessionUpdate: 'session_info_update', _meta: { 'cognition.ai/statusEnum': statusEnum } });
+  status('working');
+  r.handle('{"id":3,"result":{"stopReason":"end_turn"}}');
+  assert.deepEqual([r.finished, r.settled], [true, false]);
+  status('blocked');
+  update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK' } });
+  assert.deepEqual([r.settled, r.text, r.error], [true, 'OK', undefined]);
+  update({ sessionUpdate: 'user_message_chunk' }, { 'cognition.ai/session': { 'cognition.ai/overageDollars': 0.5 } });
+  assert.equal(r.limitReached, true);
 });
 test('unsafe configuration is refused', () => {
   const w = new World(basic);

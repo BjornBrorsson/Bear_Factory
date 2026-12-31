@@ -13,7 +13,7 @@ import { readTicketTriage, TicketTriage } from './ticketTriage';
 import { readExecutionJobs } from './jobVisibility';
 import { readReviewEvidenceConfig, readReviewEvidence, readReviewAttachment, requestReviewQuestion } from './reviewEvidenceStore';
 import { readScopePlans } from './scopePlanVisibility';
-import { readTicketExecutions } from './ticketExecutions';
+import { readExecutorAgents, readTicketExecutions } from './ticketExecutions';
 import { FactoryAccessVerifier, FactoryDraftStore, readControlConfig, readMachineControlConfig, readControlJson, KeyFetcher } from './factoryControl';
 
 export interface FactoryDashboardOptions {
@@ -49,7 +49,7 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
   const drafts = control ? new FactoryDraftStore(control.inboxRoot) : undefined;
   const manualCapacity = control ? new ManualCapacityStore(control.inboxRoot) : undefined;
   const publisher=control&&options.publishQueue&&options.publishResults?new TicketPublishQueue(options.publishQueue,options.publishResults):undefined;
-  const actions=control?new TicketActionStore(control.inboxRoot,publisher,options.directTicketLane):undefined;
+  const actions=control?new TicketActionStore(control.inboxRoot,publisher,options.directTicketLane,repository=>readExecutorAgents(options.ticketExecutions,repository)):undefined;
   const reviewEvidence=!machine&&options.reviewEvidenceFile?readReviewEvidenceConfig(options.reviewEvidenceFile):undefined;
   const canWrite = (board: PortfolioSnapshotBoard | undefined): boolean => board?.mode === 'tickets' && board.writeEnabled === true;
   const ticketBoard = (key: string) => options.snapshotFile ? readPortfolioSnapshot(options.snapshotFile).find(b=>b.tickets?.some(t=>t.detailKey===key)) : undefined;
@@ -119,7 +119,7 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
       if(!options.snapshotFile||!verifier)return send('Ticket detail not configured','text/plain',404);
       if(!await verifier.authorized(req.headers['cf-access-jwt-assertion']))return send('Authentication required','text/plain',401);
       if(req.method!=='GET')return send('Method not allowed','text/plain',405);
-      try{const key=pathname.split('/')[3];const data=readTicketDetail(options.snapshotFile,key);const board=ticketBoard(key);const writeEnabled=canWrite(board);const directEnabled=writeEnabled&&board?.repoStatus?.private===true&&directLaneMatches(options.directTicketLane,{project:data.board,repository:data.detail.repository});return send(JSON.stringify({...data,actions:actions?.forTicket(data.detail.repository,data.detail.ticketPath)||[],assignableAgents:writeEnabled?assignableAgents:[],writeEnabled,directEnabled,publishEnabled:(!!publisher||directEnabled)&&writeEnabled}),'application/json');}
+      try{const key=pathname.split('/')[3];const data=readTicketDetail(options.snapshotFile,key);const board=ticketBoard(key);const writeEnabled=canWrite(board);const executorAgents=writeEnabled?readExecutorAgents(options.ticketExecutions,data.detail.repository):[];const directEnabled=writeEnabled&&board?.repoStatus?.private===true&&directLaneMatches(options.directTicketLane,{project:data.board,repository:data.detail.repository});return send(JSON.stringify({...data,actions:actions?.forTicket(data.detail.repository,data.detail.ticketPath)||[],assignableAgents:executorAgents.length?['auto',...executorAgents]:writeEnabled?assignableAgents:[],executorEnabled:executorAgents.length>0,writeEnabled,directEnabled,publishEnabled:(!!publisher||directEnabled)&&writeEnabled}),'application/json');}
       catch{return send('Ticket detail no longer available; refresh','text/plain',404);}
     }
     if (pathname === '/api/capacity/manual') {

@@ -22,6 +22,20 @@ export function implementationPrompt(input: PromptInput, resumed: boolean): stri
   ].join('\n');
 }
 
+export interface CloudWork { repository: string; branch: string; from: string; baseBranch: string; merge?: string; }
+/** For a session on another machine: the branch is the only thing the executor takes over. */
+export function cloudPrompt(input: PromptInput, work: CloudWork, resumed: boolean): string {
+  const branch = [
+    'Repository: ' + work.repository + '. Fetch and check out the existing branch ' + work.branch + '. It starts at commit ' + work.from + ' and holds the current state of the work. Bring over anything you have not pushed yet.',
+    ...(work.merge ? ['Merge commit ' + work.merge + ' from ' + work.baseBranch + ' into it and resolve the conflicts, keeping both intentions.'] : []),
+    'Commit to that branch and push it to the same name, without force. Do not open a pull request, do not push to any other branch and do not merge into ' + work.baseBranch + '. The executor tests and reviews your branch and opens the pull request.',
+    'Do not publish, deploy, buy anything or change credentials. Do not edit files in the ticket board: the executor updates the ticket.', ''
+  ];
+  const text = implementationPrompt(input, resumed);
+  return [...branch, ...text.split('\n').filter(l => !l.startsWith('Do not commit, push') && !l.startsWith('Continue the same ticket in'))].join('\n')
+    .replace('The current directory holds the project files.', 'Work in your clone of the repository.');
+}
+
 export function reviewPrompt(input: PromptInput, diff: string): string {
   return [
     'Review another agent\'s change to the project ' + input.project + '. You did not write it. The current directory holds the changed project; you can read it but not change it.', '',
