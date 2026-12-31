@@ -117,6 +117,10 @@ async function main(){
   snapshot([completed]);assert.equal(run('start',{repository:project,ticketId:'T1',agent:'codex'}).r.code,'completed-ticket');
   snapshot([b],new Date(now-2*3600000).toISOString());assert.equal(run('start',{repository:project,ticketId:'T1',agent:'codex'}).r.code,'stale-ticket');
   snapshot([b]);assert.equal(requests(),before);
+  // The executor also wins for a project in the direct lane.
+  const lane={queue:dir('lane-queue'),results:dir('lane-results'),projects:[{name:'Example',repository:project}]};
+  assert.equal(run('start',{repository:project,ticketId:'T1',agent:'codex'},{...live,directLane:lane}).r.state,'with-dispatcher');
+  assert.equal(fs.readdirSync(lane.queue).length+fs.readdirSync(live.publishQueue).length,0);
   // A comment still goes through publication.
   assert.equal(run('comment',{...target,value:'Another note'}).r.state,'queued');assert.equal(fs.readdirSync(live.publishQueue).length,1);
   // Progress: fixed fields from the executor's own record, and none of the text an agent wrote.
