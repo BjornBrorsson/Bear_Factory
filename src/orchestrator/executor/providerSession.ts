@@ -28,6 +28,11 @@ export interface SessionProvider {
   timeoutMinutes?: number;
   /** Devin only: session options that must be set and confirmed before the prompt, such as a model that costs no quota. */
   sessionOptions?: Record<string, string>;
+  /**
+   * Runs the CLI in a bubblewrap mount namespace where only the workspace, /tmp and these paths can be written.
+   * List the directories in which the CLI keeps its sessions and login. A review gets a read-only workspace.
+   */
+  confine?: { executable: string; writable: string[] };
   /** Row name in the capacity snapshot. Providers with the same row share one allowance and never run at the same time. */
   capacityName: string;
   maxUsedPercent?: number;
@@ -64,6 +69,13 @@ export function sessionArgs(provider: SessionProvider, access: SessionAccess, re
     ...extra, ...(resumeSessionId ? ['--resume', resumeSessionId] : [])];
 }
 
+/** The operating system enforces this boundary, whatever a shell command inside the session looks like. */
+export function confinedCommand(provider: SessionProvider, access: SessionAccess, cwd: string, args: string[]): [string, string[]] {
+  if (!provider.confine) return [provider.executable, args];
+  return [provider.confine.executable, ['--die-with-parent', '--unshare-pid', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--bind', '/tmp', '/tmp',
+    ...provider.confine.writable.flatMap(p => ['--bind-try', p, p]), access === 'write' ? '--bind' : '--ro-bind', cwd, cwd, '--chdir', cwd, '--', provider.executable, ...args]];
+}
+
 /** Kernel start time of a process, or undefined when it is gone. Linux only. */
 export function processStart(pid: number): string | undefined {
   try {
@@ -84,7 +96,8 @@ export function runProviderSession(request: SessionRequest, onStart: (pid: numbe
   return new Promise(resolve => {
     let settled = false, timedOut = false, aborted = false, buffer = '', stderr = '';
     const progress = (): SessionProgress => ({ sessionId: reader.sessionId, lastMessage: reader.text.slice(0, 2000) || undefined, usage: reader.usage });
-    const child = cp.spawn(provider.executable, sessionArgs(provider, request.access, request.resumeSessionId), {
+    const [executable, args] = confinedCommand(provider, request.access, request.cwd, sessionArgs(provider, request.access, request.resumeSessionId));
+    const child = cp.spawn(executable, args, {
       cwd: request.cwd, env: { ...runnerEnvironment(provider.home, provider.path), ...provider.environment }, stdio: ['pipe', 'pipe', 'pipe'], detached: true,
       ...(provider.uid === undefined ? {} : { uid: provider.uid, gid: provider.gid })
     });

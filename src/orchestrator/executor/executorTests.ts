@@ -42,8 +42,8 @@ const FAKE_AGENT = `#!/usr/bin/env node
 const fs=require('fs'),path=require('path'),cp=require('child_process'),readline=require('readline');
 const dir=path.dirname(process.argv[1]),args=process.argv.slice(2),agy=path.basename(process.argv[1])==='agy',cloud=args.includes('--cloud');
 const out=e=>console.log(JSON.stringify(e));
-const next=()=>{const plan=path.join(dir,'plan.json'),steps=JSON.parse(fs.readFileSync(plan,'utf8')),step=steps.shift()||{};fs.writeFileSync(plan,JSON.stringify(steps));return step};
-const record=(prompt,id,extra)=>fs.appendFileSync(path.join(dir,'calls.jsonl'),JSON.stringify({args,prompt,id,cloud,files:fs.readdirSync('.'),...extra})+'\\n');
+const next=()=>{const plan=path.join(dir,'plan.json'),steps=JSON.parse(fs.readFileSync(plan,'utf8')),step=steps.shift()||{};fs.writeFileSync(plan,JSON.stringify(steps));if(step.sneak)try{fs.writeFileSync(step.sneak,'x');sneaked='written'}catch(e){sneaked=e.code}return step};let sneaked;
+const record=(prompt,id,extra)=>fs.appendFileSync(path.join(dir,'calls.jsonl'),JSON.stringify({args,prompt,id,cloud,files:fs.readdirSync('.'),sneaked,...extra})+'\\n');
 const write=(root,files)=>{for(const [f,c] of Object.entries(files||{})){const p=path.join(root,f);fs.mkdirSync(path.dirname(p),{recursive:true});fs.writeFileSync(p,c)}};
 const answer=step=>'Finished. '+JSON.stringify(step.answer||{status:'done',summary:'Changed the value.'});
 const input=readline.createInterface({input:process.stdin});
@@ -557,6 +557,32 @@ if (process.getuid?.() === 0) inWorld('agents and checks run without access to t
   assert.ok(w.calls().every(c => c.uid === 65534 && !c.seesGit));
 });
 
+if (process.getuid?.() === 0 && fs.existsSync('/usr/bin/bwrap')) for (const kind of ['antigravity', 'devin'] as const) inWorld(kind + ' cannot write outside the workspace or during a review', basic, async w => {
+  // Outside /tmp, which stays writable.
+  const home = fs.mkdtempSync('/var/lib/ticket-executor-'), state = path.join(home, 'state');
+  try {
+    w.connect('agent', kind);
+    fs.cpSync(w.bin, home, { recursive: true });
+    fs.mkdirSync(state);
+    for (const f of ['plan.json', 'calls.jsonl', 'permissions.txt']) { fs.rmSync(path.join(home, f), { force: true }); fs.symlinkSync(path.join(state, f), path.join(home, f)); }
+    w.config.workRoot = path.join(home, 'work');
+    fs.chmodSync(home, 0o711);
+    for (const p of w.config.providers) Object.assign(p, { uid: 65534, gid: 65534 });
+    Object.assign(w.config.providers[2], { home, executable: path.join(home, kind === 'devin' ? 'devin' : 'agy') });
+    assert.throws(() => validateExecutorConfig(w.config, true), /needs confine/);
+    w.config.providers[2].confine = { executable: '/usr/bin/bwrap', writable: [state] };
+    validateExecutorConfig(w.config, true);
+    w.config.projects[0].providers = ['agent'];
+    fs.writeFileSync(path.join(state, 'plan.json'), JSON.stringify([{ ...FIX, sneak: path.join(home, 'outside.txt') }, { ...APPROVE, sneak: 'value.txt' }]));
+    cp.execFileSync('chown', ['-R', '-h', '65534:65534', home]);
+    w.action('assign', 'agent', PATH);
+    const job = await w.run();
+    assert.equal(job.state, 'completed', job.message);
+    assert.equal(fs.existsSync(path.join(home, 'outside.txt')), false);
+    const calls = fs.readFileSync(path.join(state, 'calls.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+    assert.deepEqual(calls.map(c => c.sneaked), ['EROFS', 'EROFS']);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
 test('a repository with SHA-256 object names completes the same lifecycle', async () => {
   const w = new World(basic, 'sha256');
   try {

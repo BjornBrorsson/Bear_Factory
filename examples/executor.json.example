@@ -47,7 +47,14 @@
       "uid": 2006,
       "gid": 2006,
       "capacityName": "Antigravity",
-      "maxUsedPercent": 85
+      "maxUsedPercent": 85,
+      "confine": {
+        "executable": "/usr/bin/bwrap",
+        "writable": [
+          "/var/lib/agent-antigravity/.gemini",
+          "/var/lib/agent-antigravity/.cache"
+        ]
+      }
     },
     {
       "id": "devin-cli-pro",
@@ -58,7 +65,16 @@
       "uid": 2004,
       "gid": 2004,
       "capacityName": "Devin Pro",
-      "maxUsedPercent": 85
+      "maxUsedPercent": 85,
+      "confine": {
+        "executable": "/usr/bin/bwrap",
+        "writable": [
+          "/var/lib/agent-devin-pro/.local/share/devin",
+          "/var/lib/agent-devin-pro/.config/devin",
+          "/var/lib/agent-devin-pro/.devin",
+          "/var/lib/agent-devin-pro/.cache"
+        ]
+      }
     },
     {
       "id": "devin-cli-max",
@@ -69,7 +85,16 @@
       "uid": 2005,
       "gid": 2005,
       "capacityName": "Devin Max",
-      "maxUsedPercent": 85
+      "maxUsedPercent": 85,
+      "confine": {
+        "executable": "/usr/bin/bwrap",
+        "writable": [
+          "/var/lib/agent-devin-max/.local/share/devin",
+          "/var/lib/agent-devin-max/.config/devin",
+          "/var/lib/agent-devin-max/.devin",
+          "/var/lib/agent-devin-max/.cache"
+        ]
+      }
     },
     {
       "id": "devin-cloud-pro",

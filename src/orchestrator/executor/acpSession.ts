@@ -23,7 +23,8 @@ const PROTOCOL_VERSION = 1;
 /**
  * Decides one permission request. The CLI reports the exact rule it wants, such as
  * Write(/some/directory). Its own sandbox does not apply over ACP, so writes outside
- * the workspace are refused here; the separate account remains the outer boundary.
+ * the workspace are refused here. A shell command is reported only by its program, as in
+ * Exec(printf), so the boundary that holds is `confine` in the provider settings.
  */
 export function permits(rule: unknown, access: SessionAccess, cwd: string, home: string): boolean {
   const match = typeof rule === 'string' ? /^([\w-]+)(?:\(([\s\S]*)\))?$/.exec(rule) : null;
