@@ -1,3 +1,5 @@
+import { checkCapacity, rememberReadings } from './capacityGate';
+import { workLogText } from './ticketChange';
 import * as assert from 'node:assert/strict';
 import * as cp from 'child_process';
 import * as fs from 'fs';
@@ -89,6 +91,8 @@ class World {
   public readonly bin = path.join(this.root, 'bin');
   public readonly config: ExecutorConfig;
   public readonly pulls: any[] = [];
+  /** Path parts that GitHub answers with 403. */
+  public denied: string[] = [];
   public checks: any[] = [];
   public mergeableState = 'clean';
   public repository: any = { id: 42, full_name: 'example/demo', private: true, default_branch: 'main' };
@@ -161,7 +165,10 @@ class World {
         if (method === 'GET' && suffix === '') return this.repository;
         if (method === 'GET' && suffix.startsWith('/pulls?')) return this.pulls;
         if (method === 'POST' && suffix === '/pulls') { const pr = { number: this.pulls.length + 1, state: 'open', merged: false, body: body.body, head: { ref: body.head } }; this.pulls.push(pr); return pr; }
+        if (this.denied.some(d => suffix.includes(d))) throw new GitHubError(403);
         if (suffix.includes('/check-runs')) return { check_runs: this.checks };
+        if (suffix.startsWith('/actions/runs?')) return { workflow_runs: this.checks.length ? [{ id: 5 }] : [] };
+        if (suffix.startsWith('/actions/runs/5/jobs')) return { jobs: this.checks.map(({ output, ...job }) => ({ ...job, steps: [{ name: 'lint', conclusion: 'success' }, { name: 'unit', conclusion: job.conclusion }] })) };
         if (suffix.includes('/status')) return { statuses: [] };
         const pr = this.pulls[Number(suffix.split('/')[2]) - 1];
         const head = this.head(pr.head.ref);
@@ -357,6 +364,33 @@ inWorld('a CI-only project merges on its required checks', basic, async w => {
   job = await w.run(3);
   assert.equal(job.state, 'completed', job.message);
 });
+inWorld('checks are read from GitHub Actions when check runs are refused', basic, async w => {
+  Object.assign(w.config.projects[0], { requiredChecks: ['build'] });
+  w.denied = ['/check-runs', '/status'];
+  w.action('assign', 'codex', PATH);
+  w.plan(FIX, APPROVE);
+  assert.equal((await w.run()).state, 'awaiting-ci');
+  w.checks = [{ name: 'build', status: 'completed', conclusion: 'failure' }];
+  w.plan({ write: { 'value.txt': '2 \n' } }, APPROVE);
+  await w.run(2);
+  assert.ok(w.calls()[2].prompt.includes('Failed steps: unit.'));
+  assert.equal(w.merges, 0);
+  w.checks = [{ name: 'build', status: 'completed', conclusion: 'success' }];
+  w.plan({ write: { 'value.txt': '2\n\n' } }, APPROVE);
+  const job = await w.run(3);
+  assert.equal(job.state, 'completed', job.message);
+});
+inWorld('a finished change goes to the owner when no check can be read', basic, async w => {
+  Object.assign(w.config.projects[0], { requiredChecks: ['build'] });
+  w.denied = ['/check-runs', '/status', '/actions/'];
+  w.action('assign', 'codex', PATH);
+  w.plan(FIX, APPROVE);
+  const job = await w.run();
+  assert.equal(job.state, 'needs-owner', job.message);
+  assert.match(job.question!, /check build/);
+  assert.ok(job.prUrl);
+  assert.equal(w.merges, 0);
+});
 inWorld('a moved default branch is merged; only real conflicts go back to the agent', basic, async w => {
   Object.assign(w.config.projects[0], { requiredChecks: ['build'] });
   w.action('assign', 'codex', PATH);
@@ -491,6 +525,43 @@ inWorld('a cloud session works on its own branch and gets the same checks', basi
   assert.equal(w.git('show', 'main:value.txt'), '2');
   assert.match(w.git('show', 'main:Tickets/Completed/DEM-2_value.md'), /Status\*\* \| Done/);
   assert.equal(w.git('for-each-ref', '--format=%(refname)', 'refs/heads/factory').includes('-cloud-'), false);
+});
+inWorld('a cloud session can correct only its summary after a rejected review', basic, async w => {
+  w.connect('cloud', 'devin-cloud');
+  w.action('assign', 'cloud', PATH);
+  const reject = { answer: { approved: false, findings: ['DEM-2_value.md: the search result is not recorded'] } };
+  const full = 'The search found three references. ' + 'Checked one more file. '.repeat(40) + 'Links resolve.';
+  w.plan({ ...FIX, answer: { status: 'done', summary: 'First.' } }, reject, { answer: { status: 'done', summary: full } }, APPROVE);
+  const job = await w.run();
+  assert.equal(job.state, 'completed', job.message);
+  const c = w.calls();
+  assert.equal(c.length, 4);
+  assert.ok(c[2].prompt.includes('the search result is not recorded') && c[2].prompt.includes('push nothing'));
+  assert.ok(c[1].prompt.includes('wrote its work log entry'));
+  const done = w.git('show', 'main:Tickets/Completed/DEM-2_value.md');
+  assert.ok(done.includes(full) && !done.includes('independently reviewed'));
+});
+test('one failed reading falls back to the last live one while that is recent', () => {
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'capacity-')), 'capacity.json'), now = Date.now(), last = new Map();
+  const write = (status: string, used: number | null, minutesAgo: number) => fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, providers: [{ name: 'Devin Max', status, source: 'test', checkedAt: new Date(now - minutesAgo * 60000).toISOString(), windows: used === null ? [] : [{ name: 'day', unit: 'percent', used, available: 100 - used, total: 100, resetsAt: null }] }] }));
+  const check = (at = now) => checkCapacity(file, { id: 'max', capacityName: 'Devin Max' } as any, 30, at, last);
+  write('unavailable', null, 0);
+  assert.equal(check().allowed, false);
+  write('live', 4, 15); rememberReadings(file, last);
+  write('unavailable', null, 0); rememberReadings(file, last);
+  assert.deepEqual([check().allowed, check().usedPercent, check().observedAt], [true, 4, new Date(now - 15 * 60000).toISOString()]);
+  assert.match(check(now + 16 * 60000).reason, /unavailable/);
+  write('live', 95, 1); rememberReadings(file, last);
+  write('offline', null, 0);
+  assert.equal(check().allowed, false);
+  write('unavailable', null, 0);
+  assert.match(check().reason, /95%/);
+});
+test('a long work log entry ends after a whole sentence', () => {
+  assert.equal(workLogText('One  line.\nTwo.'), 'One line. Two.');
+  assert.equal(workLogText('First sentence is here. Second sentence is too long', 40), 'First sentence is here.');
+  assert.equal(workLogText('word '.repeat(20), 40), 'word word word word word word word ...');
+  assert.ok(workLogText('x'.repeat(5000)).length <= 2000);
 });
 inWorld('a cloud session may start from a newer default branch and resolves conflicts', basic, async w => {
   w.connect('cloud', 'devin-cloud');

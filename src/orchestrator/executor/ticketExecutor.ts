@@ -6,7 +6,7 @@ import { readPortfolioSnapshot } from '../dashboard/portfolioSnapshot';
 import { TicketActionStore, TicketActionView } from '../dashboard/ticketActions';
 import { credential, github, GitHubError, GitHubRequest } from '../dashboard/ticketPublisher';
 import { publishExecutorAgents, publishTicketExecutions } from '../dashboard/ticketExecutions';
-import { checkCapacity } from './capacityGate';
+import { checkCapacity, LastReadings, rememberReadings } from './capacityGate';
 import type { ExecutorConfig, ExecutorProject } from './config';
 import { ACTIVE_STATES, isTerminal, JobSession, JobState, TicketJob, TicketJobStore } from './jobStore';
 import { cloudPrompt, implementationPrompt, PromptInput, reviewPrompt } from './prompts';
@@ -99,6 +99,7 @@ export class TicketExecutor {
 
   /** One pass: record new requests, then advance every job that can move. */
   public async tick(): Promise<void> {
+    rememberReadings(this.config.capacityFile, this.readings);
     this.collectRequests();
     const { jobs, invalid } = this.store.list();
     if (invalid) this.log(invalid + ' job record(s) cannot be read');
@@ -292,7 +293,8 @@ export class TicketExecutor {
   // ---- Sessions -----------------------------------------------------------
 
   private candidates(project: ExecutorProject): SessionProvider[] { return project.providers.map(id => this.config.providers.find(p => p.id === id)!); }
-  private capacity(p: SessionProvider) { return checkCapacity(this.config.capacityFile, p, this.config.capacityMaxAgeMinutes ?? 30); }
+  private readonly readings: LastReadings = new Map();
+  private capacity(p: SessionProvider) { return checkCapacity(this.config.capacityFile, p, this.config.capacityMaxAgeMinutes ?? 30, Date.now(), this.readings); }
 
   private implementer(job: TicketJob, project: ExecutorProject): SessionProvider {
     const all = this.candidates(project), chosen = job.requestedAgent === 'auto' ? undefined : all.find(p => p.id === job.requestedAgent);
@@ -448,7 +450,9 @@ export class TicketExecutor {
   private takeCloudWork(run: JobRun): boolean {
     const { job, workspace } = run, from = job.cloudFrom!, tip = workspace.fetchCloud(job.cloudBranch!);
     const again = (why: string) => { job.feedback = why; this.store.save(job); return false; };
-    if (tip === from) return again('Nothing was pushed to ' + job.cloudBranch + '. Commit your work and push it to that branch.');
+    // After a rejected review only the summary, and with it the work log, may need a correction.
+    const summaryOnly = tip === from && job.headSha === from && !job.mergeParent;
+    if (tip === from && !summaryOnly) return again('Nothing was pushed to ' + job.cloudBranch + '. Commit your work and push it to that branch.');
     if (!workspace.contains(tip, from)) return again('The branch ' + job.cloudBranch + ' no longer contains commit ' + from + '. Put your work on top of that commit and push without force.');
     if (job.mergeParent && !workspace.contains(tip, job.mergeParent)) return again('The branch ' + job.cloudBranch + ' does not contain commit ' + job.mergeParent + '. Merge it and push again.');
     const base = workspace.mergeBaseOf(workspace.fetchBase(job.baseBranch!), tip);
@@ -620,10 +624,14 @@ export class TicketExecutor {
   private async checks(project: ExecutorProject, sha: string, query: JobRun['query']): Promise<{ pending: string[]; failed: string[]; unclear: string[] }> {
     const pending: string[] = [], failed: string[] = [], unclear: string[] = [];
     if (!project.requiredChecks?.length) return { pending, failed, unclear };
-    const runs = (await query('GET', '/commits/' + sha + '/check-runs?per_page=100&filter=latest')).check_runs || [];
-    const statuses = (await query('GET', '/commits/' + sha + '/status?per_page=100')).statuses || [];
+    const refused = (e: unknown) => { if (e instanceof GitHubError && e.status === 403) return undefined; throw e; };
+    // GitHub gives personal access tokens no right to read check runs; the jobs behind them carry the same names.
+    const runs: any[] | undefined = await query('GET', '/commits/' + sha + '/check-runs?per_page=100&filter=latest').then(r => r.check_runs || [], refused)
+      ?? await this.actionJobs(sha, query).catch(refused);
+    const statuses: any[] | undefined = await query('GET', '/commits/' + sha + '/status?per_page=100').then(r => r.statuses || [], refused);
     for (const name of project.requiredChecks) {
-      const matching = runs.filter((r: any) => r.name === name), status = statuses.find((s: any) => s.context === name);
+      const matching = (runs || []).filter((r: any) => r.name === name), status = statuses?.find((s: any) => s.context === name);
+      if (!runs && !status) throw new Stop('needs-owner', 'Reviewed. GitHub does not let the executor read the check ' + name + '. Please look at the pull request and merge it when its checks have passed.');
       const bad = matching.find((r: any) => r.status === 'completed' && r.conclusion !== 'success');
       if (bad && bad.conclusion !== 'failure') unclear.push(name + ' (' + bad.conclusion + ')');
       else if (bad) failed.push(name + ': ' + bad.conclusion + (bad.output?.summary ? '\n' + String(bad.output.summary).slice(0, 4000) : ''));
@@ -631,6 +639,15 @@ export class TicketExecutor {
       else if (!(matching.length || status) || matching.some((r: any) => r.status !== 'completed') || status?.state === 'pending') pending.push(name);
     }
     return { pending, failed, unclear };
+  }
+  /** GitHub Actions jobs for a commit, in the shape of check runs. */
+  private async actionJobs(sha: string, query: JobRun['query']): Promise<any[]> {
+    const runs = (await query('GET', '/actions/runs?per_page=50&head_sha=' + sha)).workflow_runs || [], jobs: any[] = [];
+    for (const run of runs) for (const j of (await query('GET', '/actions/runs/' + run.id + '/jobs?per_page=100&filter=latest')).jobs || []) {
+      const steps = (j.steps || []).filter((s: any) => s.conclusion === 'failure').map((s: any) => s.name);
+      jobs.push({ name: j.name, status: j.status, conclusion: j.conclusion, output: { summary: (steps.length ? 'Failed steps: ' + steps.join(', ') + '. ' : '') + (j.html_url || '') } });
+    }
+    return jobs;
   }
 }
 

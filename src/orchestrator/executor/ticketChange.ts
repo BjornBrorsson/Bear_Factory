@@ -24,12 +24,20 @@ export function unfinishedDependencies(dependsOn: string[], files: string[], roo
     return !finished.some(name => name.startsWith(key) && !/[a-z0-9]/.test(name[key.length] || ''));
   });
 }
+export const MAX_WORK_LOG = 2000;
+/** One line for the work log. A text that is too long ends after a whole sentence, or else after a whole word. */
+export function workLogText(summary: string, max = MAX_WORK_LOG): string {
+  const text = summary.replace(/\s+/g, ' ').trim();
+  if (text.length <= max) return text;
+  const head = text.slice(0, max - 4), sentence = Math.max(...['. ', '! ', '? '].map(e => head.lastIndexOf(e)));
+  return sentence > max / 2 ? head.slice(0, sentence + 1) : head.slice(0, head.lastIndexOf(' ') > 0 ? head.lastIndexOf(' ') : head.length) + ' ...';
+}
 /** The ticket as it should read once the job's pull request is merged. */
 export function completeTicket(found: FoundTicket, files: string[], root: string, agent: string, summary: string, date: string): { from: string; to: string; markdown: string } {
   const column = files.map(f => columnOf(f, root)).find(c => COMPLETED.test(c)) || 'Completed';
   let markdown = TicketParser.updateTicketAssignee(TicketParser.updateTicketStatus(found.markdown, 'Done'), agent);
   found.ticket.acceptanceCriteria.forEach((c, i) => { if (!c.done) markdown = TicketParser.toggleCriterion(markdown, i, true); });
-  const entry = '- **' + date + '**: Implemented by ' + agent + '; independently reviewed. ' + summary.replace(/\s+/g, ' ').trim().slice(0, 400);
+  const entry = '- **' + date + '**: Implemented by ' + agent + '. ' + workLogText(summary);
   const log = markdown.match(/^##\s+Work\s+Log[^\n]*\n/im);
   markdown = log ? markdown.slice(0, log.index! + log[0].length) + '\n' + entry + '\n' + markdown.slice(log.index! + log[0].length).replace(/^\s*\n/, '') : markdown.trimEnd() + '\n\n## Work Log\n\n' + entry + '\n';
   return { from: found.path, to: root + '/' + column + '/' + path.posix.basename(found.path), markdown };
