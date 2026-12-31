@@ -21,8 +21,13 @@ const amount = (v: unknown): number | null => {
 /** Provider quota snapshot is display-only, never an authorization or dispatch source. Unknown is never zero. */
 export function readProviderCapacity(file: string): ProviderCapacity[] {
   if (fs.statSync(file).size > 128*1024) throw new Error('Capacity snapshot too large');
-  const raw = JSON.parse(fs.readFileSync(file,'utf8'));
-  if (raw.schemaVersion !== 1 || !Array.isArray(raw.providers) || raw.providers.length > 50) throw new Error('Invalid capacity snapshot');
+  return parseProviderCapacity(JSON.parse(fs.readFileSync(file,'utf8')));
+}
+
+/** Parse bounded publisher bytes already read by a protected input adapter. */
+export function parseProviderCapacity(value: unknown): ProviderCapacity[] {
+  const raw = value as any;
+  if (!raw || typeof raw !== 'object' || raw.schemaVersion !== 1 || !Array.isArray(raw.providers) || raw.providers.length > 50) throw new Error('Invalid capacity snapshot');
   const keys = new Set<string>();
   return raw.providers.map((p:any) => {
     const name = str(p.name); if (keys.has(name)) throw new Error('Duplicate capacity provider'); keys.add(name);

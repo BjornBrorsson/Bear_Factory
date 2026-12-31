@@ -68,8 +68,13 @@ function readRepoStatus(raw: any, repository: string | undefined): PortfolioRepo
 /** A private snapshot is informational only and never a dispatch source. */
 export function readPortfolioSnapshot(file: string): PortfolioSnapshotBoard[] {
   if (fs.statSync(file).size > PORTFOLIO_SNAPSHOT_MAX_BYTES) throw new Error('Portfolio snapshot exceeds 4 MiB');
-  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
-  if (raw.schemaVersion !== 1 || !Array.isArray(raw.boards) || raw.boards.length > 50) throw new Error('Invalid portfolio snapshot');
+  return parsePortfolioSnapshot(JSON.parse(fs.readFileSync(file, 'utf8')));
+}
+
+/** Parse bounded publisher bytes already read by a protected input adapter. */
+export function parsePortfolioSnapshot(value: unknown): PortfolioSnapshotBoard[] {
+  const raw = value as any;
+  if (!raw || typeof raw !== 'object' || raw.schemaVersion !== 1 || !Array.isArray(raw.boards) || raw.boards.length > 50) throw new Error('Invalid portfolio snapshot');
   const asOf = text(raw.asOf);
   if (!Number.isFinite(Date.parse(asOf))) throw new Error('Invalid snapshot timestamp');
   return raw.boards.map((board: any) => {
