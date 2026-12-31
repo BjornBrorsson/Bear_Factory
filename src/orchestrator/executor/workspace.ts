@@ -46,7 +46,8 @@ export class JobWorkspace {
   /** Fetches the default branch and returns its current commit. */
   public fetchBase(branch: string): string {
     fs.mkdirSync(this.root, { recursive: true });
-    fs.chmodSync(this.root, 0o711);
+    // Bubblewrap must be able to read every directory above the workspace. The trees and the Git data below stay private.
+    fs.chmodSync(this.root, 0o755);
     if (!fs.existsSync(this.gitDir)) {
       // The local copy must use the same object format as the remote, or the fetch is refused.
       const tip = this.git(['ls-remote', this.remote, 'refs/heads/' + branch], { auth: true, standalone: true }).split(/\s/)[0];

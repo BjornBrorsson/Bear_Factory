@@ -85,7 +85,7 @@ export function validateExecutorConfig(c: ExecutorConfig, runningAsRoot = proces
     check(id(p.uid) && id(p.gid) && range(p.maxUsedPercent, 0, 100) && range(p.timeoutMinutes, 1, 600), 'provider ' + p.id);
     check(p.extraArgs === undefined || Array.isArray(p.extraArgs) && p.extraArgs.every(a => typeof a === 'string'), 'provider arguments');
     check(p.sessionOptions === undefined || p.kind.startsWith('devin') && Object.entries(p.sessionOptions).every(([k, v]) => /^[a-z_]{1,40}$/.test(k) && k !== 'repos' && text(v)), 'sessionOptions of ' + p.id);
-    check(p.confine === undefined || absolute(p.confine.executable) && Array.isArray(p.confine.writable) && p.confine.writable.length <= 20 && p.confine.writable.every(w => absolute(w) && path.normalize(w) === w && w.startsWith(p.home + '/')), 'confine of ' + p.id);
+    check(p.confine === undefined || absolute(p.confine.executable) && [p.confine.writable, p.confine.readOnly ?? []].every(list => Array.isArray(list) && list.length <= 20 && list.every(w => absolute(w) && path.normalize(w) === w && w.startsWith(p.home + '/'))), 'confine of ' + p.id);
     // Neither CLI keeps shell commands inside the workspace or a review read-only by itself.
     check(!runningAsRoot || p.confine || p.kind !== 'devin' && p.kind !== 'antigravity', 'provider ' + p.id + ' needs confine');
     check(p.environment === undefined || Object.entries(p.environment).every(([k, v]) => PASSED_SETTINGS.includes(k) && text(v, 1000)), 'environment of ' + p.id);

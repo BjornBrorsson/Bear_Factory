@@ -59,7 +59,8 @@ export class TicketExecutor {
   /** Takes the executor lock and settles what an earlier run left behind. */
   public start(): void {
     this.store.initialize();
-    fs.mkdirSync(this.config.workRoot, { recursive: true, mode: 0o711 });
+    fs.mkdirSync(this.config.workRoot, { recursive: true });
+    fs.chmodSync(this.config.workRoot, 0o755); // Whatever the service's umask is, agents must reach their workspace.
     const file = path.join(this.config.jobDirectory, 'executor.lock');
     if (fs.existsSync(file)) {
       const [pid, started] = fs.readFileSync(file, 'utf8').trim().split(' ');

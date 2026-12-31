@@ -563,24 +563,26 @@ if (process.getuid?.() === 0 && fs.existsSync('/usr/bin/bwrap')) for (const kind
   try {
     w.connect('agent', kind);
     fs.cpSync(w.bin, home, { recursive: true });
-    fs.mkdirSync(state);
+    fs.mkdirSync(path.join(state, 'program'), { recursive: true });
     for (const f of ['plan.json', 'calls.jsonl', 'permissions.txt']) { fs.rmSync(path.join(home, f), { force: true }); fs.symlinkSync(path.join(state, f), path.join(home, f)); }
     w.config.workRoot = path.join(home, 'work');
     fs.chmodSync(home, 0o711);
     for (const p of w.config.providers) Object.assign(p, { uid: 65534, gid: 65534 });
     Object.assign(w.config.providers[2], { home, executable: path.join(home, kind === 'devin' ? 'devin' : 'agy') });
     assert.throws(() => validateExecutorConfig(w.config, true), /needs confine/);
-    w.config.providers[2].confine = { executable: '/usr/bin/bwrap', writable: [state] };
+    w.config.providers[2].confine = { executable: '/usr/bin/bwrap', writable: [state], readOnly: [path.join(state, 'program')] };
     validateExecutorConfig(w.config, true);
     w.config.projects[0].providers = ['agent'];
-    fs.writeFileSync(path.join(state, 'plan.json'), JSON.stringify([{ ...FIX, sneak: path.join(home, 'outside.txt') }, { ...APPROVE, sneak: 'value.txt' }]));
+    fs.writeFileSync(path.join(state, 'plan.json'), JSON.stringify([{ write: { 'value.txt': '3\n' }, sneak: path.join(home, 'outside.txt') }, { ...FIX, sneak: path.join(state, 'program/x') }, { ...APPROVE, sneak: 'value.txt' }]));
     cp.execFileSync('chown', ['-R', '-h', '65534:65534', home]);
     w.action('assign', 'agent', PATH);
     const job = await w.run();
     assert.equal(job.state, 'completed', job.message);
     assert.equal(fs.existsSync(path.join(home, 'outside.txt')), false);
+    // Newer bubblewrap versions need to read each directory above the workspace.
+    assert.equal(fs.statSync(w.config.workRoot).mode & 0o777, 0o755);
     const calls = fs.readFileSync(path.join(state, 'calls.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-    assert.deepEqual(calls.map(c => c.sneaked), ['EROFS', 'EROFS']);
+    assert.deepEqual(calls.map(c => c.sneaked), ['EROFS', 'EROFS', 'EROFS']);
   } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
 test('a repository with SHA-256 object names completes the same lifecycle', async () => {

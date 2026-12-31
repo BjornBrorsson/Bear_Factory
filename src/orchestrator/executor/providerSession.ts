@@ -32,7 +32,7 @@ export interface SessionProvider {
    * Runs the CLI in a bubblewrap mount namespace where only the workspace, /tmp and these paths can be written.
    * List the directories in which the CLI keeps its sessions and login. A review gets a read-only workspace.
    */
-  confine?: { executable: string; writable: string[] };
+  confine?: { executable: string; writable: string[]; /** Paths inside those directories that stay read-only, such as the CLI's own program files. */ readOnly?: string[] };
   /** Row name in the capacity snapshot. Providers with the same row share one allowance and never run at the same time. */
   capacityName: string;
   maxUsedPercent?: number;
@@ -73,7 +73,7 @@ export function sessionArgs(provider: SessionProvider, access: SessionAccess, re
 export function confinedCommand(provider: SessionProvider, access: SessionAccess, cwd: string, args: string[]): [string, string[]] {
   if (!provider.confine) return [provider.executable, args];
   return [provider.confine.executable, ['--die-with-parent', '--unshare-pid', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc', '--bind', '/tmp', '/tmp',
-    ...provider.confine.writable.flatMap(p => ['--bind-try', p, p]), access === 'write' ? '--bind' : '--ro-bind', cwd, cwd, '--chdir', cwd, '--', provider.executable, ...args]];
+    ...provider.confine.writable.flatMap(p => ['--bind-try', p, p]), ...(provider.confine.readOnly || []).flatMap(p => ['--ro-bind-try', p, p]), access === 'write' ? '--bind' : '--ro-bind', cwd, cwd, '--chdir', cwd, '--', provider.executable, ...args]];
 }
 
 /** Kernel start time of a process, or undefined when it is gone. Linux only. */

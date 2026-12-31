@@ -70,9 +70,11 @@
         "executable": "/usr/bin/bwrap",
         "writable": [
           "/var/lib/agent-devin-pro/.local/share/devin",
-          "/var/lib/agent-devin-pro/.config/devin",
           "/var/lib/agent-devin-pro/.devin",
           "/var/lib/agent-devin-pro/.cache"
+        ],
+        "readOnly": [
+          "/var/lib/agent-devin-pro/.local/share/devin/cli/_versions"
         ]
       }
     },
@@ -90,9 +92,11 @@
         "executable": "/usr/bin/bwrap",
         "writable": [
           "/var/lib/agent-devin-max/.local/share/devin",
-          "/var/lib/agent-devin-max/.config/devin",
           "/var/lib/agent-devin-max/.devin",
           "/var/lib/agent-devin-max/.cache"
+        ],
+        "readOnly": [
+          "/var/lib/agent-devin-max/.local/share/devin/cli/_versions"
         ]
       }
     },
