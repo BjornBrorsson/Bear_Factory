@@ -2,11 +2,12 @@ import { parsePortfolioSnapshot, PORTFOLIO_SNAPSHOT_MAX_BYTES } from '../../src/
 import type { PortfolioSnapshotBoard } from '../../src/orchestrator/dashboard/portfolioSnapshot';
 import { parseProviderCapacity } from '../../src/orchestrator/dashboard/providerCapacity';
 import { parseSessionObservations } from '../../src/orchestrator/dashboard/sessionObservations';
+import { projectJobs } from './jobView';
 import type { RemoteConfig, Project, Source } from './config';
 import { validAlias, validTicket } from './config';
 import { readOnlyProtectedJson } from './safeInputs';
 
-export type Route = {kind:'status'}|{kind:'ticket';project:string;id:string}|{kind:'capacity'}|{kind:'sessions'};
+export type Route = {kind:'status'}|{kind:'ticket';project:string;id:string}|{kind:'capacity'}|{kind:'sessions'}|{kind:'jobs'};
 export interface ReadResult { status:200|404|409|503; body:Record<string,unknown> }
 const no=(status:404|409|503,error:string):ReadResult=>({status,body:{schemaVersion:1,dispatchable:false,error}});
 const ok=(body:Record<string,unknown>):ReadResult=>({status:200,body:{schemaVersion:1,dispatchable:false,...body}});
@@ -14,6 +15,7 @@ export function routeFor(url:string):Route|null {
   if(url==='/v1/status')return {kind:'status'};
   if(url==='/v1/capacity')return {kind:'capacity'};
   if(url==='/v1/sessions')return {kind:'sessions'};
+  if(url==='/v1/jobs')return {kind:'jobs'};
   const m=/^\/v1\/projects\/([^/]+)\/tickets\/([^/]+)$/.exec(url);
   return m&&validAlias(m[1])&&validTicket(m[2])?{kind:'ticket',project:m[1],id:m[2]}:null;
 }
@@ -123,6 +125,10 @@ export class RemoteReadService {
           const current=captureFresh&&fresh(r.lastSeenAt,s,now)&&r.freshness==='fresh';
           return {alias:r.alias,source:r.source,state:current?r.state:'unknown',lastSeenAt:r.lastSeenAt,freshness:current?'fresh':'stale'};
         }),authorization:'informational-only'});
+      }
+      if(route.kind==='jobs'){
+        const s=this.config.jobs;if(!s)return no(404,'not-configured');
+        return ok(projectJobs(this.readProtectedJson(s.file,s.publisherUid,512*1024),this.config.projects,s.maxAgeSeconds,now));
       }
       return no(404,'not-found');
     }catch{return no(503,'snapshot-unavailable');}

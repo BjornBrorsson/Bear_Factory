@@ -230,7 +230,9 @@ export class TicketExecutor {
         job.errors = (job.errors || 0) + 1;
         job.notBefore = new Date(Date.now() + Math.min(60, 2 ** job.errors) * 60000).toISOString();
         const text = e instanceof GitHubError ? 'GitHub answered with status ' + e.status + '.' : message(e);
-        this.store.transition(job, job.errors >= 6 ? 'failed' : 'paused', text + (job.errors >= 6 ? ' It did not recover after several tries.' : ' It will be tried again.'));
+        // A question to the owner stays open while GitHub is unreachable.
+        if (job.state === 'needs-owner') { this.log('Job ' + job.id + ': ' + text); this.store.save(job); }
+        else this.store.transition(job, job.errors >= 6 ? 'failed' : 'paused', text + (job.errors >= 6 ? ' It did not recover after several tries.' : ' It will be tried again.'));
       }
     }
     if (job.state === 'completed') new JobWorkspace(path.join(this.config.workRoot, job.id), '', undefined, { name: '', email: '' }).remove();

@@ -18,6 +18,8 @@ export interface SessionProvider {
   uid?: number;
   gid?: number;
   path?: string;
+  /** Extra settings such as a proxy or CODEX_HOME. Only the names in PASSED_SETTINGS are accepted. */
+  environment?: Record<string, string>;
   extraArgs?: string[];
   timeoutMinutes?: number;
   /** Row name in the capacity snapshot. */
@@ -29,6 +31,8 @@ export interface SessionRequest { provider: SessionProvider; cwd: string; prompt
 export interface SessionProgress { sessionId: string | null; lastMessage?: string; usage?: SessionUsage; }
 export interface SessionResult extends SessionProgress { ok: boolean; text: string; error?: string; limitReached: boolean; }
 
+/** Names that cannot carry an API key or change how the CLI is billed. */
+export const PASSED_SETTINGS = ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'];
 const MAX_LINE = 8 * 1024 * 1024;
 const SESSION_ID = /^[A-Za-z0-9_-]{8,100}$/;
 
@@ -123,7 +127,7 @@ export function runProviderSession(request: SessionRequest, onStart: (pid: numbe
     let settled = false, timedOut = false, aborted = false, buffer = '', stderr = '';
     const progress = (): SessionProgress => ({ sessionId: reader.sessionId, lastMessage: reader.text.slice(0, 2000) || undefined, usage: reader.usage });
     const child = cp.spawn(provider.executable, sessionArgs(provider, request.access, request.resumeSessionId), {
-      cwd: request.cwd, env: runnerEnvironment(provider.home, provider.path), stdio: ['pipe', 'pipe', 'pipe'], detached: true,
+      cwd: request.cwd, env: { ...runnerEnvironment(provider.home, provider.path), ...provider.environment }, stdio: ['pipe', 'pipe', 'pipe'], detached: true,
       ...(provider.uid === undefined ? {} : { uid: provider.uid, gid: provider.gid })
     });
     const stop = () => { if (child.pid) killGroup(child.pid); };

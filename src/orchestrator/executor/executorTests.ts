@@ -424,6 +424,7 @@ test('unsafe configuration is refused', () => {
   try {
     assert.doesNotThrow(() => validateExecutorConfig(w.config, false));
     assert.throws(() => validateExecutorConfig(w.config, true), /uid/);
+    assert.throws(() => validateExecutorConfig({ ...w.config, providers: [{ ...w.config.providers[0], environment: { OPENAI_API_KEY: 'x' } }] }, false), /environment/);
     assert.throws(() => validateExecutorConfig({ ...w.config, projects: [{ ...w.config.projects[0], verify: [] }] }, false), /merge automatically/);
     assert.throws(() => validateExecutorConfig({ ...w.config, acceptAssignmentsAfter: '' }, false), /acceptAssignmentsAfter/);
     const example = JSON.parse(fs.readFileSync('examples/executor.json.example', 'utf8'));

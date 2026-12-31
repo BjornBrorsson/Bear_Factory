@@ -22,6 +22,8 @@ export interface RemoteConfig {
   portfolio: Source|null;
   capacity: Source|null;
   sessionObservations: Source|null;
+  /** Ticket job summary published by the executor. Optional, so existing configurations stay valid. */
+  jobs: Source|null;
   sessionProjectAliases: string[];
   projects: Project[];
   providers: Provider[];
@@ -64,11 +66,12 @@ export function parseConfig(raw:unknown):RemoteConfig|null {
   const r=record(raw);
   if(r.schemaVersion!==1||typeof r.enabled!=='boolean')throw Error('Invalid remote config');
   if(!r.enabled)return null;
-  exact(r,['schemaVersion','enabled','port','identity','portfolio','capacity','sessionObservations','sessionProjectAliases','projects','providers']);
+  const keys=['schemaVersion','enabled','port','identity','portfolio','capacity','sessionObservations','sessionProjectAliases','projects','providers'];
+  exact(r,'jobs' in r?[...keys,'jobs']:keys);
   const readerUid=process.getuid?.();
   if(process.platform!=='linux'||!validUid(readerUid)||readerUid===0||process.geteuid?.()!==readerUid)throw Error('Separate unprivileged Linux reader required');
-  const portfolio=source(r.portfolio),capacity=source(r.capacity),sessionObservations=source(r.sessionObservations);
-  if([portfolio,capacity,sessionObservations].some(s=>s&&s.publisherUid===readerUid))throw Error('Publisher and reader must be different users');
+  const portfolio=source(r.portfolio),capacity=source(r.capacity),sessionObservations=source(r.sessionObservations),jobs=source(r.jobs??null);
+  if([portfolio,capacity,sessionObservations,jobs].some(s=>s&&s.publisherUid===readerUid))throw Error('Publisher and reader must be different users');
   const projects=arr(r.projects,50).map(raw=>{
     const v=exact(raw,['alias','board','repository']);
     const repository=text(v.repository);if(!/^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(repository))throw Error('Invalid project repository');
@@ -82,6 +85,7 @@ export function parseConfig(raw:unknown):RemoteConfig|null {
   });
   unique(projects.map(p=>p.alias));unique(projects.map(p=>p.repository.toLowerCase()+'\0'+p.board));
   unique(providers.map(p=>p.alias));unique(providers.map(p=>p.name));
+  if(jobs&&!projects.length)throw Error('Jobs require explicit project scope');
   if((portfolio===null)!==(projects.length===0)||(capacity===null)!==(providers.length===0))throw Error('Missing explicit source scopes');
   const sessionProjectAliases=arr(r.sessionProjectAliases,50).map(alias);
   unique(sessionProjectAliases);
@@ -91,11 +95,11 @@ export function parseConfig(raw:unknown):RemoteConfig|null {
     if(p.board.length>120||!/[\p{L}\p{N}]/u.test(p.board[0]??'')||!/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(p.board)||TOKEN_LIKE.test(p.board)||projects.filter(other=>other.board===p.board).length!==1)throw Error('Ambiguous or invalid session project label');
   }
   if(sessionObservations&&sessionObservations.maxAgeSeconds>300)throw Error('Session freshness cannot exceed five minutes');
-  unique([portfolio?.file,capacity?.file,sessionObservations?.file].filter((v):v is string=>!!v));
-  return {schemaVersion:1,enabled:true,port:num(r.port,1,65535),identity:identity(r.identity),portfolio,capacity,sessionObservations,sessionProjectAliases,projects,providers};
+  unique([portfolio?.file,capacity?.file,sessionObservations?.file,jobs?.file].filter((v):v is string=>!!v));
+  return {schemaVersion:1,enabled:true,port:num(r.port,1,65535),identity:identity(r.identity),portfolio,capacity,sessionObservations,jobs,sessionProjectAliases,projects,providers};
 }
 export function loadConfig(file:string):RemoteConfig|null {
   const config=parseConfig(protectedConfigJson(file));
-  if(config&&[config.portfolio,config.capacity,config.sessionObservations].some(s=>s&&s.file===path.resolve(file)))throw Error('Config cannot be a data source');
+  if(config&&[config.portfolio,config.capacity,config.sessionObservations,config.jobs].some(s=>s&&s.file===path.resolve(file)))throw Error('Config cannot be a data source');
   return config;
 }

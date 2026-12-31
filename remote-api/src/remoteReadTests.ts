@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { startRemoteRead } from './server';
 import { parseConfig, loadConfig } from './config';
+import { projectJobs } from './jobView';
 import { strictJson, protectedJson, readOnlyProtectedJson } from './safeInputs';
 
 const secretMarker='DO_NOT_EXPOSE_fixture_secret';
@@ -63,19 +64,20 @@ test('standalone REST + actual MCP SDK fixture',async t=>{
   // reader injection only exists in this SDK test entry, not config or main.
   const testParent=path.join(process.cwd(),'scratch');fs.mkdirSync(testParent,{recursive:true,mode:0o700});
   const root=fs.mkdtempSync(path.join(testParent,'remote-read-'));fs.chmodSync(root,0o700);
-  const p=path.join(root,'portfolio.json'),c=path.join(root,'capacity.json'),s=path.join(root,'sessions.json'),cfg=path.join(root,'config.json');
+  const p=path.join(root,'portfolio.json'),c=path.join(root,'capacity.json'),s=path.join(root,'sessions.json'),j=path.join(root,'executions.json'),cfg=path.join(root,'config.json');
   write(p,portfolio());write(c,capacity());write(s,observations());
+  write(j,{schemaVersion:1,capturedAt:iso(),available:true,truncated:false,rows:[{id:alias,project:'Example internal',repository:'example/private-project',ticketId:'DEMO-1',title:'Fix it',state:'completed',active:false,sessions:[{role:'implementation',provider:'codex',sessionId:'thread-12345678',state:'completed'}]}]});
   const uid=process.getuid!(),publisherUid=uid+1;
   const source=(file:string)=>({file,publisherUid,maxAgeSeconds:300});
   const config={schemaVersion:1,enabled:true,port:emptyPort,identity:{issuer,audience,ownerAudience,otherAudiences:[otherAudience],serviceClientId:clientId,minIssuedAt:Math.floor(baseNow/1000)-60,maxTokenLifetimeSeconds:900},
-    portfolio:source(p),capacity:source(c),sessionObservations:source(s),sessionProjectAliases:['example'],projects:[{alias:'example',board:'Example internal',repository:'example/private-project'}],providers:[{alias:'provider',name:'Provider private profile',windows:[{alias:'weekly',name:'weekly actual'},{alias:'passed',name:'past reset'},{alias:'credits',name:'unknown reset'}]}]};
+    portfolio:source(p),capacity:source(c),sessionObservations:source(s),jobs:source(j),sessionProjectAliases:['example'],projects:[{alias:'example',board:'Example internal',repository:'example/private-project'}],providers:[{alias:'provider',name:'Provider private profile',windows:[{alias:'weekly',name:'weekly actual'},{alias:'passed',name:'past reset'},{alias:'credits',name:'unknown reset'}]}]};
   let reads=0;
   let server:Awaited<ReturnType<typeof startRemoteRead>>|null=null;
   try {
     await t.test('default disabled and strict config, duplicate JSON and wrong source refused',async()=>{
       assert.equal(await startRemoteRead({schemaVersion:1,enabled:false}),null);
       assert.ok(parseConfig(config));
-      for(const field of ['portfolio','capacity','sessionObservations'] as const)assert.throws(()=>parseConfig({...config,[field]:{...config[field],publisherUid:uid}}),/reader/i);
+      for(const field of ['portfolio','capacity','sessionObservations','jobs'] as const)assert.throws(()=>parseConfig({...config,[field]:{...config[field],publisherUid:uid}}),/reader/i);
       assert.throws(()=>parseConfig({...config,sessionProjectAliases:[]}),/scope/i);
       assert.throws(()=>parseConfig({...config,sessionProjectAliases:['unlisted']}),/scope/i);
       assert.throws(()=>parseConfig({...config,sessionProjectAliases:['example','example']}),/duplicate/i);
@@ -220,14 +222,14 @@ test('standalone REST + actual MCP SDK fixture',async t=>{
       assert.equal((await rpc('{"jsonrpc":"2.0","id":1,"method":"subscriptions/listen"}')).status,400);
       assert.equal((await rpc(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'x'.repeat(33000)}}))).status,400);
     });
-    await t.test('real SDK Streamable HTTP client discovers four actual read tools, result parity and schema scope',async()=>{
+    await t.test('real SDK Streamable HTTP client discovers five actual read tools, result parity and schema scope',async()=>{
       const client=new Client({name:'factory-test',version:'1.0'},{versionNegotiation:{mode:{pin:'2026-07-28'}}});
       try {
         await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:'+port+'/mcp'),{requestInit:{headers:auth}}));
         const tools=await client.listTools();
-        assert.deepEqual(tools.tools.map(t=>t.name).sort(),['factory_capacity','factory_sessions','factory_status','factory_ticket']);
+        assert.deepEqual(tools.tools.map(t=>t.name).sort(),['factory_capacity','factory_jobs','factory_sessions','factory_status','factory_ticket']);
         assert.ok(tools.tools.every(t=>t.annotations?.readOnlyHint===true));
-        const checks:[string,Record<string,unknown>,string][]=[['factory_status',{},'/v1/status'],['factory_ticket',{project:'example',ticketId:'DEMO-1'},'/v1/projects/example/tickets/DEMO-1'],['factory_capacity',{},'/v1/capacity'],['factory_sessions',{},'/v1/sessions']];
+        const checks:[string,Record<string,unknown>,string][]=[['factory_status',{},'/v1/status'],['factory_ticket',{project:'example',ticketId:'DEMO-1'},'/v1/projects/example/tickets/DEMO-1'],['factory_capacity',{},'/v1/capacity'],['factory_sessions',{},'/v1/sessions'],['factory_jobs',{},'/v1/jobs']];
         for(const [name,args,url] of checks){
           const result=await client.callTool({name,arguments:args});
           assert.ok(!result.isError,JSON.stringify(result));assert.deepEqual(result.structuredContent,await get(url));notLeaks(result);
@@ -250,4 +252,18 @@ test('standalone REST + actual MCP SDK fixture',async t=>{
       }finally{await client.close();}
     });
   }finally{if(server)await server.close();fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test('ticket jobs are scoped, bounded to known fields and never active on stale evidence',()=>{
+  const now=Date.parse('2026-01-01T12:00:00Z'),at=(m:number)=>new Date(now-m*60000).toISOString();
+  const session={role:'implementation',provider:'codex',model:'m',sessionId:'thread-12345678',state:'running',active:true,startedAt:at(5),lastSeenAt:at(1),finishedAt:null,lastMessage:'Working',error:null,usage:{inputTokens:1,outputTokens:2},usedPercentBefore:10,usedPercentAfter:null,internal:secretMarker};
+  const row={id:alias,project:'Example internal',repository:'example/private-project',ticketId:'DEMO-1',title:'Fix it',state:'implementing',active:true,message:'codex is working on the ticket.',question:null,updatedAt:at(1),createdAt:at(6),sessions:[session],events:[{at:at(6),text:'Job created.'}],ticketPath:secretMarker};
+  const snapshot=(capturedAt:string)=>({schemaVersion:1,capturedAt,available:true,truncated:false,rows:[row,{...row,repository:'example/nonallowed'}]});
+  const projects=[{alias:'example',board:'Example internal',repository:'example/private-project'}];
+  const fresh:any=projectJobs(snapshot(at(1)),projects,300,now);
+  assert.equal(fresh.jobs.length,1);assert.equal(fresh.jobs[0].project,'example');assert.equal(fresh.jobs[0].sessions[0].sessionId,'thread-12345678');assert.equal(fresh.jobs[0].sessions[0].active,true);
+  notLeaks(fresh);
+  const stale:any=projectJobs(snapshot(at(10)),projects,300,now);
+  assert.equal(stale.stale,true);assert.equal(stale.jobs[0].active,false);assert.equal(stale.jobs[0].sessions[0].active,false);
+  assert.throws(()=>projectJobs({schemaVersion:2},projects,300,now));
 });

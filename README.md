@@ -110,6 +110,8 @@ The candidate worker requires the Linux/systemd setup above, protected coordinat
 
 Pass the job directory to the dashboard with `--ticket-executions /path/to/private/executor/jobs`. It then shows each job with its session IDs, messages, questions, tests, review and pull request, and serves the same data at `/api/executions`. A session counts as active only while it has given a sign of life in the last three minutes.
 
+The optional [read-only REST and MCP service](remote-api/README.md) offers the same jobs to an assistant as `factory_jobs`. Set `executionSnapshotFile` in the executor and point the service's `jobs` source at that file.
+
 ### Scope suggestions and visual review
 
 The read-only `plan-scopes --config /path/to/private/scope-planner.json` worker inventories a bounded set of safe, tracked existing source files at the exact registered private revision and uses separate eligible Free planning/review sessions. It can suggest one existing source file for a current unassigned Ready ticket; it does not assign that ticket or modify code. Expose only its separate protected root-owned metadata directory with `--scope-plans /path/to/private/scope-results`. The dashboard discards suggestions whose ticket identity/revision/blob is no longer current. Review and explicitly update a ticket's scope before it enters the code candidate lane.

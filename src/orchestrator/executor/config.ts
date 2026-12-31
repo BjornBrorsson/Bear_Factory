@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { DirectTicketLaneConfig, validateDirectTicketLane } from '../dashboard/directTicketLane';
-import type { SessionProvider } from './providerSession';
+import { PASSED_SETTINGS, SessionProvider } from './providerSession';
 import type { RunAs } from './workspace';
 
 export interface ExecutorProject {
@@ -78,6 +78,7 @@ export function validateExecutorConfig(c: ExecutorConfig, runningAsRoot = proces
     check(/^[a-z0-9-]{1,40}$/.test(p.id) && (p.kind === 'codex' || p.kind === 'claude') && absolute(p.executable) && absolute(p.home) && text(p.model) && text(p.capacityName), 'provider ' + p.id);
     check(id(p.uid) && id(p.gid) && range(p.maxUsedPercent, 0, 100) && range(p.timeoutMinutes, 1, 600), 'provider ' + p.id);
     check(p.extraArgs === undefined || Array.isArray(p.extraArgs) && p.extraArgs.every(a => typeof a === 'string'), 'provider arguments');
+    check(p.environment === undefined || Object.entries(p.environment).every(([k, v]) => PASSED_SETTINGS.includes(k) && text(v, 1000)), 'environment of ' + p.id);
     // An agent must never share the executor's account, which can read repository credentials.
     check(!runningAsRoot || p.uid !== undefined && p.gid !== undefined, 'provider ' + p.id + ' needs its own uid and gid');
   }
