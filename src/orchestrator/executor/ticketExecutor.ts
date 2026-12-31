@@ -29,6 +29,8 @@ const WAIT_MINUTES = 10;
 const OTHER_LANE = 'devin-cli';
 
 /** Stops the current step and leaves the job in the given state. */
+/** After this many cut-offs in a row the next one counts as a failed attempt. */
+const MAX_CUT_OFFS = 3;
 class Stop extends Error {
   constructor(readonly state: JobState, message: string, readonly retryMinutes?: number) { super(message); }
 }
@@ -357,10 +359,14 @@ export class TicketExecutor {
       record.lastMessage = result.text.slice(0, 4000) || undefined;
       record.usage = result.usage;
       record.error = result.error;
-      record.state = result.ok ? 'completed' : this.abort.signal.aborted || result.limitReached ? 'interrupted' : 'failed';
+      job.cutOffs = result.cutOff ? (job.cutOffs || 0) + 1 : 0;
+      // An interrupted session is resumed; a failed one is replaced by a new session.
+      const again = result.cutOff && job.cutOffs <= MAX_CUT_OFFS;
+      record.state = result.ok ? 'completed' : this.abort.signal.aborted || result.limitReached || again ? 'interrupted' : 'failed';
       this.store.save(job);
       if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
       if (result.limitReached) throw new Stop('paused', provider.id + ' reached its included usage limit during the session.', WAIT_MINUTES * 3);
+      if (again) throw new Stop('interrupted', 'The session was cut off: ' + result.error + ' It will be tried again.', job.cutOffs * 2);
       return { result, record };
     } finally { if (local) this.freeSlot(); release(); }
   }

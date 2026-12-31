@@ -34,6 +34,7 @@ if(codex)out({type:'thread.started',thread_id:id});else out({type:'system',subty
 for(const [f,c] of Object.entries(step.write||{})){fs.mkdirSync(path.dirname(f),{recursive:true});fs.writeFileSync(f,c);}
 if(step.hang){setInterval(()=>{},1000);}
 else if(step.limit){if(codex)out({type:'turn.failed',error:{message:'You have hit your usage limit.'}});else out({type:'rate_limit_event',session_id:id,rate_limit_info:{status:'rejected'}});setTimeout(()=>process.exit(1),200);}
+else if(step.killed)setTimeout(()=>process.kill(process.pid,'SIGKILL'),200);
 else if(step.crash)process.exit(3);
 else{const text='Finished. '+JSON.stringify(step.answer||{status:'done',summary:'Changed the value.'});
 if(codex){out({type:'item.completed',item:{type:'agent_message',text}});out({type:'turn.completed',usage:{input_tokens:10,output_tokens:5}});}
@@ -67,6 +68,7 @@ else{
   else if(m.method==='session/prompt'){
    const step=next(),prompt=m.params.prompt[0].text;record(prompt,id,{chosen});
    const finish=()=>{
+    if(step.lost)return out({jsonrpc:'2.0',id:m.id,error:{code:-1,message:'Devin cloud connection lost while session/prompt was in flight (closed by server)'}});
     if(step.limit)return out({jsonrpc:'2.0',id:m.id,error:{code:-1,message:'Internal error',data:'You are out of quota.'}});
     if(cloud&&step.write){const branch=/existing branch (\\S+)\\./.exec(prompt)[1],merge=/Merge commit (\\S+) /.exec(prompt),clone=fs.mkdtempSync(path.join(dir,'clone-')),git=(...a)=>cp.spawnSync('git',['-c','user.name=c','-c','user.email=c@localhost',...a],{cwd:clone});
      git('clone','-q','-b',branch,fs.readFileSync(path.join(dir,'remote.txt'),'utf8'),'.');if(step.newerBase)git('merge','-q','origin/main');if(merge)git('merge',merge[1]);write(clone,step.write);git('add','-A');git('commit','-q','-m','cloud');git('push','-q','origin',step.elsewhere?'HEAD:refs/heads/elsewhere':'HEAD');}
@@ -497,6 +499,34 @@ for (const kind of ['antigravity', 'devin'] as const) inWorld(kind + ' implement
   assert.equal(job.sessions[0].lastMessage, 'Changed the value.');
   if (kind === 'devin') assert.equal(c[2].chosen.mode, 'ask');
   else assert.ok(!c[2].args.includes('--dangerously-skip-permissions') && c[2].args.includes('{"useG1Credits":false}'));
+});
+inWorld('a session that is cut off continues without losing an attempt', basic, async w => {
+  w.connect('cloud', 'devin-cloud');
+  w.action('assign', 'cloud', PATH);
+  w.plan({ lost: true });
+  let job = await w.run();
+  assert.deepEqual([job.state, job.attempts, job.sessions[0].state], ['interrupted', 0, 'interrupted'], job.message);
+  assert.match(job.message, /connection lost.*tried again\.$/);
+  assert.ok(Date.parse(job.notBefore!) > Date.now());
+  const branch = job.cloudBranch;
+  w.plan({ ...FIX, answer: undefined }, APPROVE);
+  job = await w.run();
+  assert.equal(job.state, 'completed', job.message);
+  const c = w.calls();
+  assert.equal(c[1].id, c[0].id);
+  assert.ok(branch && c[1].prompt.includes('existing branch ' + branch + '.'));
+});
+inWorld('a killed process continues in its session, but not for ever', basic, async w => {
+  w.action('assign', 'codex', PATH);
+  w.plan({ killed: true, write: { 'value.txt': '2\n' } }, { killed: true }, { killed: true });
+  let job = await w.run(3);
+  assert.deepEqual([job.state, job.attempts, job.cutOffs], ['interrupted', 0, 3], job.message);
+  assert.equal(w.calls()[1].files.includes('value.txt'), true); // The work so far is still there.
+  w.plan({ killed: true }, { write: { 'value.txt': '2\n' } }, APPROVE);
+  job = await w.run();
+  assert.deepEqual([job.state, job.attempts], ['completed', 2], job.message);
+  const ids = w.calls().filter(c => c.codex).map(c => c.id);
+  assert.ok(ids.slice(0, 4).every(id => id === ids[0]) && ids[4] !== ids[0]);
 });
 inWorld('a used-up Devin or Antigravity allowance pauses the job', basic, async w => {
   w.connect('agy', 'antigravity');

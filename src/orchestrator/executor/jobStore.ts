@@ -65,6 +65,8 @@ export interface TicketJob {
   /** Consecutive infrastructure errors, not agent failures. */
   errors?: number;
   reviewFailures?: number;
+  /** Sessions in a row that were cut off from outside. They do not count as attempts. */
+  cutOffs?: number;
   /** Provider whose account owns the current work tree. */
   workTree?: string;
   mergeSummary?: string;

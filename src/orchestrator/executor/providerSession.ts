@@ -40,7 +40,9 @@ export interface SessionProvider {
 export type SessionAccess = 'write' | 'read-only';
 export interface SessionRequest { provider: SessionProvider; cwd: string; prompt: string; access: SessionAccess; resumeSessionId?: string; repository?: string; }
 export interface SessionProgress { sessionId: string | null; lastMessage?: string; usage?: SessionUsage; }
-export interface SessionResult extends SessionProgress { ok: boolean; text: string; error?: string; limitReached: boolean; }
+export interface SessionResult extends SessionProgress { ok: boolean; text: string; error?: string; limitReached: boolean;
+  /** The process was killed from outside or the line to a cloud session broke. Says nothing about the agent's work; the session itself can go on. */
+  cutOff?: boolean; }
 
 /** Names that cannot carry an API key or change how the CLI is billed. */
 export const PASSED_SETTINGS = ['HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS', 'CODEX_HOME', 'CLAUDE_CONFIG_DIR'];
@@ -123,7 +125,7 @@ export function runProviderSession(request: SessionRequest, onStart: (pid: numbe
     const timer = setTimeout(() => { timedOut = true; stop(); }, (provider.timeoutMinutes ?? 45) * 60000);
     const abort = () => { aborted = true; stop(); };
     signal?.addEventListener('abort', abort, { once: true });
-    const finish = (code: number | null, spawnError?: string) => {
+    const finish = (code: number | null, spawnError?: string, signalName?: string | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -137,10 +139,13 @@ export function runProviderSession(request: SessionRequest, onStart: (pid: numbe
       else if (!error && code !== 0 && !(acp?.finished)) error = 'The provider CLI exited with code ' + code + '. ' + stderr.trim().slice(-500);
       else if (!error && !reader.finished) error = 'The provider CLI ended without reporting a completed turn.';
       else if (!error && !reader.sessionId) error = 'The provider did not report a session ID.';
-      resolve({ ...progress(), ok: !error, text: reader.text, error, limitReached: reader.limitReached });
+      const killed = !!signalName && !stopping && !reader.error && !reader.finished;
+      const lineLost = provider.kind === 'devin-cloud' && !!reader.sessionId && /connection (?:was )?(?:lost|closed|reset)|closed by server/i.test(reader.error || '');
+      if (killed) error = 'The provider CLI was stopped by ' + signalName + ', for example because memory ran out.';
+      resolve({ ...progress(), ok: !error, text: reader.text, error, limitReached: reader.limitReached, cutOff: !aborted && !timedOut && !reader.limitReached && (killed || lineLost) });
     };
     child.once('error', e => finish(null, 'The provider CLI could not start: ' + e.message));
-    child.once('close', code => finish(code));
+    child.once('close', (code, signalName) => finish(code, undefined, signalName));
     child.stderr!.on('data', d => { stderr = (stderr + d).slice(-4000); });
     child.stdout!.setEncoding('utf8');
     child.stdout!.on('data', (chunk: string) => {
