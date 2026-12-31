@@ -43,7 +43,7 @@ export interface JobEvent { at: string; text: string; }
 export interface TicketJob {
   schemaVersion: 1;
   id: string;
-  source: 'assignment' | 'ready-queue';
+  source: 'assignment' | 'api' | 'ready-queue';
   project: string;
   repository: string;
   ticketId: string;
@@ -137,7 +137,7 @@ export class TicketJobStore {
    * Claims the ticket and records the job. Returns undefined when another job
    * holds the ticket. The lock is created exclusively, so two claims cannot both win.
    */
-  public create(input: Pick<TicketJob, 'id' | 'source' | 'project' | 'repository' | 'ticketId' | 'ticketPath' | 'title' | 'requestedAgent'>): TicketJob | undefined {
+  public create(input: Pick<TicketJob, 'id' | 'source' | 'project' | 'repository' | 'ticketId' | 'ticketPath' | 'title' | 'requestedAgent'>, requestIds: string[] = []): TicketJob | undefined {
     if (this.get(input.id)) return undefined;
     const lock = this.lockFile(input.repository, input.ticketPath);
     if (fs.existsSync(lock)) {
@@ -154,7 +154,7 @@ export class TicketJobStore {
     const now = new Date().toISOString();
     const slug = input.ticketId.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'ticket';
     const job: TicketJob = {
-      schemaVersion: 1, ...input, state: 'queued', message: 'Waiting for an agent.', next: 'implement', requestIds: input.source === 'assignment' ? [input.id] : [], attempts: 0, createdAt: now, updatedAt: now,
+      schemaVersion: 1, ...input, state: 'queued', message: 'Waiting for an agent.', next: 'implement', requestIds, attempts: 0, createdAt: now, updatedAt: now,
       branch: 'factory/' + slug + '-' + input.id.slice(0, 8), sessions: [], events: [{ at: now, text: 'Job created.' }]
     };
     this.save(job);

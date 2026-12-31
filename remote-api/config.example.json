@@ -33,6 +33,11 @@
     "publisherUid": 1004,
     "maxAgeSeconds": 300
   },
+  "start": {
+    "directory": "/path/to/private/start-requests",
+    "agents": ["auto", "codex", "claude-code"],
+    "projects": ["example-project"]
+  },
   "sessionProjectAliases": ["example-project"],
   "projects": [
     {

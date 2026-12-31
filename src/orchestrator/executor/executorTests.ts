@@ -7,6 +7,7 @@ import { randomUUID } from 'crypto';
 import { ExecutorConfig, validateExecutorConfig } from './config';
 import { TicketJob, TicketJobStore } from './jobStore';
 import { SessionEventReader, sessionArgs, finalJson, processStart } from './providerSession';
+import { writeStartRequest } from './startRequests';
 import { TicketExecutor } from './ticketExecutor';
 import { GitHubError } from '../dashboard/ticketPublisher';
 import { readTicketExecutions } from '../dashboard/ticketExecutions';
@@ -62,11 +63,12 @@ class World {
     const p = (name: string) => path.join(this.root, name);
     fs.writeFileSync(p('token'), 'synthetic-token', { mode: 0o600 });
     fs.mkdirSync(p('actions'));
+    fs.mkdirSync(p('starts'));
     fs.mkdirSync(p('published'), { mode: 0o750 });
     const provider = (id: string, kind: 'codex' | 'claude', capacityName: string) => ({ id, kind, capacityName, model: 'test-model', executable: path.join(this.bin, kind), home: this.bin, path: process.env.PATH, timeoutMinutes: 1 });
     this.config = {
       schemaVersion: 1, jobDirectory: p('jobs'), workRoot: p('work'), snapshotFile: p('snapshot.json'), capacityFile: p('capacity.json'), actionsRoot: p('actions'),
-      acceptAssignmentsAfter: '2020-01-01T00:00:00Z', executionSnapshotFile: p('published/executions.json'),
+      acceptAssignmentsAfter: '2020-01-01T00:00:00Z', executionSnapshotFile: p('published/executions.json'), startRequests: { directory: p('starts'), uid: process.getuid!() },
       providers: [provider('codex', 'codex', 'Codex'), provider('claude-code', 'claude', 'Claude Code')],
       projects: [{ name: 'Demo', repository: 'example/demo', repositoryId: 42, ticketRoot: 'Tickets', credentialFile: p('token'), providers: ['codex', 'claude-code'], merge: 'auto', verify: [['grep', '-q', '2', 'value.txt']] }]
     };
@@ -377,6 +379,21 @@ inWorld('history, the older lane and other repositories are ignored', basic, asy
   w.repository.id = 43;
   assert.equal((await w.run()).state, 'blocked');
   assert.equal(w.calls().length, 0);
+});
+inWorld('a start request from the API runs once and settles earlier assignments', basic, async w => {
+  const starts = w.config.startRequests!.directory;
+  w.action('assign', 'claude-code', PATH, new Date(Date.now() - 60000));
+  const { id } = writeStartRequest(starts, { repository: 'example/demo', ticketPath: PATH, agent: 'auto' });
+  fs.writeFileSync(path.join(starts, 'start-' + randomUUID() + '.json'), '{"schemaVersion":1}');
+  w.plan(FIX, APPROVE);
+  const job = await w.run(3);
+  assert.equal(job.state, 'completed', job.message);
+  assert.deepEqual([job.id, job.source, w.jobs().length], [id, 'api', 1]);
+  assert.deepEqual(fs.readdirSync(starts), []);
+  writeStartRequest(starts, { repository: 'example/demo', ticketPath: PATH, agent: 'codex' });
+  w.config.startRequests!.uid = 12345; // Only files from the service's own account count.
+  await w.run();
+  assert.equal(w.jobs().length, 1);
 });
 inWorld('a public repository needs explicit permission', basic, async w => {
   w.repository.private = false;

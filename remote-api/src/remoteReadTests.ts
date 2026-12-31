@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { startRemoteRead } from './server';
 import { parseConfig, loadConfig } from './config';
+import { readStartRequests } from '../../src/orchestrator/executor/startRequests';
 import { projectJobs } from './jobView';
 import { strictJson, protectedJson, readOnlyProtectedJson } from './safeInputs';
 
@@ -242,6 +243,38 @@ test('standalone REST + actual MCP SDK fixture',async t=>{
         const unknown=await client.callTool({name:'factory_start',arguments:{}}).catch(()=>null);
         assert.ok(unknown===null||unknown.isError===true);
       }finally{await client.close();}
+    });
+    await t.test('starting a ticket needs explicit configuration, a known ticket and a live executor',async()=>{
+      const url='/v1/projects/example/tickets/DEMO-1/start';
+      const post=(p:number,path:string,body:string,headers:Record<string,string>=auth)=>simpleRequest(p,path,{...headers,host:'127.0.0.1:'+p,'content-type':'application/json','content-length':String(Buffer.byteLength(body))},'POST',body);
+      assert.equal((await post(port,url,'{"agent":"codex"}')).status,404);
+      const starts=path.join(root,'starts');fs.mkdirSync(starts,{mode:0o750});
+      const enabled={...config,start:{directory:starts,agents:['auto','codex'],projects:['example']}};
+      assert.throws(()=>parseConfig({...enabled,jobs:null}),/requires/);
+      assert.throws(()=>parseConfig({...enabled,start:{...enabled.start,projects:['other']}}),/explicit/);
+      assert.throws(()=>parseConfig({...enabled,start:{...enabled.start,directory:root}}),/data source/);
+      const second=await startRemoteRead(enabled,{bindPort:0,keyLoader:async()=>({keys:[goodJwk]}),readFixtureJson:(file,_uid,max)=>protectedJson(file,uid,max)});
+      const client=new Client({name:'factory-start-test',version:'1.0'},{versionNegotiation:{mode:{pin:'2026-07-28'}}});
+      try{
+        const q=second!.port,job=(state:string)=>write(j,{schemaVersion:1,capturedAt:new Date().toISOString(),available:true,truncated:false,rows:[{id:alias,project:'Example internal',repository:'example/private-project',ticketId:'DEMO-1',state,sessions:[],events:[]}]});
+        assert.equal((await post(q,url,'{"agent":"codex"}',{})).status,401);
+        assert.equal((await post(q,url,'{"agent":"shell"}')).status,400);
+        assert.equal((await post(q,url,'{"agent":"codex","extra":1}')).status,400);
+        assert.equal((await post(q,'/v1/projects/example/tickets/NOPE-1/start','{"agent":"codex"}')).status,404);
+        job('implementing');
+        assert.equal(JSON.parse((await post(q,url,'{"agent":"codex"}')).raw).error,'already-started');
+        write(j,{schemaVersion:1,capturedAt:iso(-3600000),available:true,truncated:false,rows:[]});
+        assert.equal(JSON.parse((await post(q,url,'{"agent":"codex"}')).raw).error,'executor-unavailable');
+        assert.deepEqual(fs.readdirSync(starts),[]);
+        job('failed');
+        const accepted=await post(q,url,'{"agent":"codex"}');assert.equal(accepted.status,202,accepted.raw);
+        await client.connect(new StreamableHTTPClientTransport(new URL('http://127.0.0.1:'+q+'/mcp'),{requestInit:{headers:auth}}));
+        const tool=(await client.listTools()).tools.find(x=>x.name==='factory_start');assert.equal(tool?.annotations?.readOnlyHint,false);
+        const result=await client.callTool({name:'factory_start',arguments:{project:'example',ticketId:'DEMO-1',agent:'auto'}});assert.ok(!result.isError,JSON.stringify(result));
+        const found=readStartRequests(starts,uid);
+        assert.deepEqual(found.map(r=>[r.repository,r.ticketPath,r.agent]).sort(),[['example/private-project','Secrets/private/DO-NOT-EXPOSE.md','auto'],['example/private-project','Secrets/private/DO-NOT-EXPOSE.md','codex']]);
+        assert.ok(found.some(r=>r.id===JSON.parse(accepted.raw).requestId));
+      }finally{await client.close();await second!.close();}
     });
     await t.test('SDK connects with separately negotiated legacy-era client as well',async()=>{
       const client=new Client({name:'factory-legacy-test',version:'1.0'},{versionNegotiation:{mode:'legacy'}});

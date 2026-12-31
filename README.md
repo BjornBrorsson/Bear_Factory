@@ -101,7 +101,7 @@ The candidate worker requires the Linux/systemd setup above, protected coordinat
 
 `execute-tickets --config /path/to/private/executor.json` turns a ticket assignment into real agent work. It starts a Codex or Claude Code session, runs the project's checks on a clean checkout, has a separate session review the change, opens a pull request and, where the project allows it, merges. Start from [`examples/executor.json.example`](examples/executor.json.example). `--once` runs a single pass; without it the command keeps running and suits a service manager.
 
-- **What starts a job:** an owner assignment to a connected agent made after `acceptAssignmentsAfter`, or a ready ticket in a project with `autoStart`. Auto requests are taken when the Auto router has decided on something other than `devin-cli`, or when `claimUnroutedAuto` is set. `devin-cli` assignments stay with the older lane.
+- **What starts a job:** an owner assignment to a connected agent made after `acceptAssignmentsAfter`, a start request from the optional REST and MCP service, or a ready ticket in a project with `autoStart`. Auto requests are taken when the Auto router has decided on something other than `devin-cli`, or when `claimUnroutedAuto` is set. `devin-cli` assignments stay with the older lane.
 - **One job per ticket:** a lock and a durable record per ticket survive restarts. A failed or blocked ticket starts again only after a new assignment.
 - **Usage:** a session starts only when a fresh capacity reading shows included usage below `maxUsedPercent`. Otherwise the job pauses and names another approved agent if one has usage left. The reading before the session is stored, and the first reading after it is added once the snapshot refreshes. API keys are not passed to the CLIs, and Codex is held to its ChatGPT login: Codex itself logs out an API-key login when that setting is on, so sign in with ChatGPT first.
 - **Isolation:** agents and checks run under the accounts in the configuration and get plain files, without repository credentials or Git metadata. When the executor runs as root, every agent needs its own `uid` and `gid`.
@@ -110,7 +110,7 @@ The candidate worker requires the Linux/systemd setup above, protected coordinat
 
 Pass the job directory to the dashboard with `--ticket-executions /path/to/private/executor/jobs`. It then shows each job with its session IDs, messages, questions, tests, review and pull request, and serves the same data at `/api/executions`. A session counts as active only while it has given a sign of life in the last three minutes.
 
-The optional [read-only REST and MCP service](remote-api/README.md) offers the same jobs to an assistant as `factory_jobs`. Set `executionSnapshotFile` in the executor and point the service's `jobs` source at that file.
+The optional [read-only REST and MCP service](remote-api/README.md) offers the same jobs to an assistant as `factory_jobs`. Set `executionSnapshotFile` in the executor and point the service's `jobs` source at that file. With `start` configured there and `startRequests` in the executor, the assistant can also start an existing ticket through `factory_start` or the REST route.
 
 ### Scope suggestions and visual review
 

@@ -12,6 +12,7 @@ import { ACTIVE_STATES, isTerminal, JobSession, JobState, TicketJob, TicketJobSt
 import { implementationPrompt, PromptInput, reviewPrompt } from './prompts';
 import { finalJson, killGroup, processStart, runProviderSession, SessionProvider, SessionResult } from './providerSession';
 import { COMPLETED, completeTicket, findTicket, FoundTicket, unfinishedDependencies } from './ticketChange';
+import { readStartRequests, removeStartRequest, StartRequest } from './startRequests';
 import { JobWorkspace, RunAs, runCommand } from './workspace';
 
 export interface ExecutorDependencies {
@@ -122,14 +123,28 @@ export class TicketExecutor {
     catch (e) { this.log('Portfolio snapshot cannot be read: ' + message(e)); }
 
     const key = (repository: string, ticketPath: string) => repository.toLowerCase() + '\0' + path.posix.basename(ticketPath);
+    let starts: StartRequest[] = [];
+    if (this.config.startRequests) {
+      try { starts = readStartRequests(this.config.startRequests.directory, this.config.startRequests.uid); }
+      catch (e) { this.log('Start requests cannot be read: ' + message(e)); }
+    }
+    const fromApi = new Set(starts.map(s => s.id));
+    // The Auto router never sees these, so 'auto' means that the executor chooses.
+    actions = [...actions, ...starts.map((s): TicketActionView => ({ id: s.id, project: '', repository: s.repository, ticketPath: s.ticketPath, blobSha: '', kind: 'assign', value: s.agent === 'auto' ? 'orchestrator' : s.agent, requestedAt: s.requestedAt, state: 'pending' }))]
+      .sort((a, b) => a.requestedAt.localeCompare(b.requestedAt) || a.id.localeCompare(b.id));
+
     const jobs = this.store.list().jobs;
+    for (const s of starts) if (jobs.some(j => j.requestIds.includes(s.id))) removeStartRequest(this.config.startRequests!.directory, s.id);
     const cutoff = Date.parse(this.config.acceptAssignmentsAfter);
-    const latest = new Map<string, TicketActionView>(), comments = new Map<string, TicketActionView[]>();
+    const latest = new Map<string, TicketActionView>(), requestIds = new Map<string, string[]>(), comments = new Map<string, TicketActionView[]>();
     for (const a of actions) {
       const project = this.project(a.repository);
       if (!project || !a.ticketPath.startsWith(project.ticketRoot + '/') || Date.parse(a.requestedAt) <= cutoff) continue;
       const ticketKey = key(a.repository, a.ticketPath);
-      if (a.kind === 'assign') latest.set(ticketKey, a); // Sorted by time, so the newest wins.
+      if (a.kind === 'assign') {
+        latest.set(ticketKey, a); // Sorted by time, so the newest wins and settles the earlier ones.
+        requestIds.set(ticketKey, [...requestIds.get(ticketKey) || [], a.id]);
+      }
       else comments.set(ticketKey, [...comments.get(ticketKey) || [], a]);
     }
     for (const job of jobs) if (!isTerminal(job)) this.applyComments(job, comments.get(key(job.repository, job.ticketPath)) || []);
@@ -137,13 +152,13 @@ export class TicketExecutor {
       if (jobs.some(j => j.requestIds.includes(a.id)) || !this.takes(a)) continue;
       const project = this.project(a.repository)!;
       const open = jobs.find(j => !isTerminal(j) && key(j.repository, j.ticketPath) === ticketKey);
-      if (open) { this.reassign(open, a); continue; }
+      if (open) { this.reassign(open, a, requestIds.get(ticketKey)!); continue; }
       const row = boards.find(b => b.repository?.toLowerCase() === a.repository.toLowerCase())?.tickets?.find(t => key(a.repository, t.ticketPath) === ticketKey);
       const base = path.posix.basename(a.ticketPath, '.md');
       this.store.create({
-        id: a.id, source: 'assignment', project: project.name, repository: project.repository, ticketId: row?.id || base,
+        id: a.id, source: fromApi.has(a.id) ? 'api' : 'assignment', project: project.name, repository: project.repository, ticketId: row?.id || base,
         ticketPath: a.ticketPath, title: row?.title || base, requestedAgent: a.value === 'orchestrator' ? 'auto' : a.value
-      });
+      }, requestIds.get(ticketKey));
     }
     for (const project of this.config.projects.filter(p => p.autoStart)) {
       const board = boards.find(b => b.repository?.toLowerCase() === project.repository.toLowerCase());
@@ -165,9 +180,9 @@ export class TicketExecutor {
     if (a.blockedReason || a.value === OTHER_LANE || a.route?.agent === OTHER_LANE) return false;
     return a.value !== 'auto' || !!a.route || this.config.claimUnroutedAuto === true;
   }
-  private reassign(job: TicketJob, a: TicketActionView): void {
+  private reassign(job: TicketJob, a: TicketActionView, requestIds: string[]): void {
     if (this.running.has(job.id)) return; // Applied when the current step ends.
-    job.requestIds.push(a.id);
+    job.requestIds = [...new Set([...job.requestIds, ...requestIds])];
     job.requestedAgent = a.value === 'orchestrator' ? 'auto' : a.value;
     delete job.recommendedProvider;
     delete job.notBefore;

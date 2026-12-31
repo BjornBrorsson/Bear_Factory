@@ -40,6 +40,8 @@ export interface ExecutorConfig {
   capacityMaxAgeMinutes?: number;
   /** One-file summary of all jobs for the read-only API, which runs under another account. */
   executionSnapshotFile?: string;
+  /** Where the REST and MCP service leaves start requests, and the account it runs as. */
+  startRequests?: { directory: string; uid: number };
   /** Dashboard action records and publisher queue. */
   actionsRoot: string;
   directLane?: DirectTicketLaneConfig;
@@ -67,6 +69,7 @@ export function validateExecutorConfig(c: ExecutorConfig, runningAsRoot = proces
   check(c && c.schemaVersion === 1, 'schemaVersion');
   for (const key of ['jobDirectory', 'workRoot', 'snapshotFile', 'capacityFile', 'actionsRoot'] as const) check(absolute(c[key]), key);
   check(c.executionSnapshotFile === undefined || absolute(c.executionSnapshotFile) && path.dirname(c.executionSnapshotFile) !== c.jobDirectory, 'executionSnapshotFile');
+  check(c.startRequests === undefined || absolute(c.startRequests.directory) && ![c.jobDirectory, c.workRoot, c.actionsRoot].includes(c.startRequests.directory) && Number.isSafeInteger(c.startRequests.uid) && c.startRequests.uid >= 0, 'startRequests');
   check(c.jobDirectory !== c.workRoot, 'jobDirectory and workRoot must differ');
   check(typeof c.acceptAssignmentsAfter === 'string' && Number.isFinite(Date.parse(c.acceptAssignmentsAfter)), 'acceptAssignmentsAfter');
   check(range(c.capacityMaxAgeMinutes, 1, 1440) && range(c.maxAttempts, 1, 10) && range(c.pollSeconds, 5, 3600), 'limits');

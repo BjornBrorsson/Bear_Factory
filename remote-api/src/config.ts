@@ -14,6 +14,7 @@ export interface Source { file: string; publisherUid: number; maxAgeSeconds: num
 export interface Project { alias: string; board: string; repository: string }
 export interface Window { alias: string; name: string }
 export interface Provider { alias: string; name: string; windows: Window[] }
+export interface StartSettings { directory: string; agents: string[]; projects: string[] }
 export interface RemoteConfig {
   schemaVersion: 1;
   enabled: true;
@@ -24,6 +25,8 @@ export interface RemoteConfig {
   sessionObservations: Source|null;
   /** Ticket job summary published by the executor. Optional, so existing configurations stay valid. */
   jobs: Source|null;
+  /** Lets the authenticated caller start tickets. Off unless configured. */
+  start: StartSettings|null;
   sessionProjectAliases: string[];
   projects: Project[];
   providers: Provider[];
@@ -67,7 +70,7 @@ export function parseConfig(raw:unknown):RemoteConfig|null {
   if(r.schemaVersion!==1||typeof r.enabled!=='boolean')throw Error('Invalid remote config');
   if(!r.enabled)return null;
   const keys=['schemaVersion','enabled','port','identity','portfolio','capacity','sessionObservations','sessionProjectAliases','projects','providers'];
-  exact(r,'jobs' in r?[...keys,'jobs']:keys);
+  exact(r,[...keys,...['jobs','start'].filter(k=>k in r)]);
   const readerUid=process.getuid?.();
   if(process.platform!=='linux'||!validUid(readerUid)||readerUid===0||process.geteuid?.()!==readerUid)throw Error('Separate unprivileged Linux reader required');
   const portfolio=source(r.portfolio),capacity=source(r.capacity),sessionObservations=source(r.sessionObservations),jobs=source(r.jobs??null);
@@ -94,9 +97,20 @@ export function parseConfig(raw:unknown):RemoteConfig|null {
     const p=projects.find(p=>p.alias===a)!;
     if(p.board.length>120||!/[\p{L}\p{N}]/u.test(p.board[0]??'')||!/^[\p{L}\p{N}][\p{L}\p{N} ._-]*$/u.test(p.board)||TOKEN_LIKE.test(p.board)||projects.filter(other=>other.board===p.board).length!==1)throw Error('Ambiguous or invalid session project label');
   }
+  let start: StartSettings|null=null;
+  if(r.start!==undefined&&r.start!==null){
+    const s=exact(r.start,['directory','agents','projects']);
+    if(!absoluteFile(s.directory)||!portfolio||!jobs)throw Error('Starting tickets requires a directory, the portfolio and the job summary');
+    const directory=s.directory;
+    if([portfolio,capacity,sessionObservations,jobs].some(source=>source&&(source.file+'/').startsWith(directory+'/')))throw Error('Start directory must not hold a data source');
+    const agents=arr(s.agents,10).map(alias),startProjects=arr(s.projects,50).map(alias);
+    unique(agents);unique(startProjects);
+    if(!agents.length||!startProjects.length||startProjects.some(a=>!projects.some(p=>p.alias===a)))throw Error('Starting tickets requires explicit agents and projects');
+    start={directory,agents,projects:startProjects};
+  }
   if(sessionObservations&&sessionObservations.maxAgeSeconds>300)throw Error('Session freshness cannot exceed five minutes');
   unique([portfolio?.file,capacity?.file,sessionObservations?.file,jobs?.file].filter((v):v is string=>!!v));
-  return {schemaVersion:1,enabled:true,port:num(r.port,1,65535),identity:identity(r.identity),portfolio,capacity,sessionObservations,jobs,sessionProjectAliases,projects,providers};
+  return {schemaVersion:1,enabled:true,port:num(r.port,1,65535),identity:identity(r.identity),portfolio,capacity,sessionObservations,jobs,start,sessionProjectAliases,projects,providers};
 }
 export function loadConfig(file:string):RemoteConfig|null {
   const config=parseConfig(protectedConfigJson(file));

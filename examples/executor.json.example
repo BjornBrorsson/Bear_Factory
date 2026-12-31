@@ -6,6 +6,7 @@
   "capacityFile": "/var/lib/factory/capacity.json",
   "capacityMaxAgeMinutes": 30,
   "executionSnapshotFile": "/var/lib/factory-executor/published/executions.json",
+  "startRequests": { "directory": "/var/lib/factory-start-requests", "uid": 2003 },
   "actionsRoot": "/var/lib/factory/actions",
   "acceptAssignmentsAfter": "2030-01-01T00:00:00Z",
   "maxAttempts": 3,
