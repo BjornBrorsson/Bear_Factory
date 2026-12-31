@@ -243,7 +243,8 @@ async function run() {
     ['src/orchestrator/controlBridge/directBridgeRegressionTests.ts', 'directBridgeRegressionTests.js'],
     ['src/orchestrator/dashboard/reviewEvidenceUiTests.ts', 'reviewEvidenceUiTests.js'],
     ['src/orchestrator/dashboard/scopePlanVisibilityTests.ts', 'scopePlanVisibilityTests.js'],
-    ['src/orchestrator/dashboard/ticketActionHistoryUiTests.ts', 'ticketActionHistoryUiTests.js']
+    ['src/orchestrator/dashboard/ticketActionHistoryUiTests.ts', 'ticketActionHistoryUiTests.js'],
+    ['src/orchestrator/executor/executorTests.ts', 'executorTests.js']
   ]) {
     await esbuild.build({entryPoints:['./'+entry],bundle:true,outfile:'./dist/'+out,external:['vscode'],format:'cjs',platform:'node',target:'node20',sourcemap:true,minify:false});
   }

@@ -1,0 +1,79 @@
+{
+  "schemaVersion": 1,
+  "jobDirectory": "/var/lib/factory-executor/jobs",
+  "workRoot": "/var/lib/factory-executor/work",
+  "snapshotFile": "/var/lib/factory/portfolio-snapshot.json",
+  "capacityFile": "/var/lib/factory/capacity.json",
+  "capacityMaxAgeMinutes": 30,
+  "executionSnapshotFile": "/var/lib/factory-executor/published/executions.json",
+  "actionsRoot": "/var/lib/factory/actions",
+  "acceptAssignmentsAfter": "2030-01-01T00:00:00Z",
+  "maxAttempts": 3,
+  "pollSeconds": 30,
+  "providers": [
+    {
+      "id": "codex",
+      "kind": "codex",
+      "executable": "/usr/local/bin/codex",
+      "model": "your-codex-model",
+      "home": "/var/lib/agent-codex",
+      "uid": 2001,
+      "gid": 2001,
+      "capacityName": "Codex",
+      "maxUsedPercent": 85
+    },
+    {
+      "id": "claude-code",
+      "kind": "claude",
+      "executable": "/usr/local/bin/claude",
+      "model": "sonnet",
+      "home": "/var/lib/agent-claude",
+      "uid": 2002,
+      "gid": 2002,
+      "capacityName": "Claude Code",
+      "maxUsedPercent": 85
+    }
+  ],
+  "projects": [
+    {
+      "name": "Example",
+      "repository": "example/project",
+      "repositoryId": 123456789,
+      "ticketRoot": "Tickets",
+      "credentialFile": "/etc/factory-executor/example.token",
+      "providers": [
+        "codex",
+        "claude-code"
+      ],
+      "autoStart": false,
+      "merge": "owner",
+      "setup": [
+        [
+          "npm",
+          "ci"
+        ]
+      ],
+      "verify": [
+        [
+          "npm",
+          "test"
+        ]
+      ]
+    },
+    {
+      "name": "CI-only example",
+      "repository": "example/ci-only",
+      "repositoryId": 987654321,
+      "ticketRoot": "Tickets",
+      "credentialFile": "/etc/factory-executor/ci-only.token",
+      "providers": [
+        "claude-code",
+        "codex"
+      ],
+      "merge": "auto",
+      "requiredChecks": [
+        "build"
+      ]
+    }
+  ]
+}

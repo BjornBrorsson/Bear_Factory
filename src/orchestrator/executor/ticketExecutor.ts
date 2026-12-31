@@ -1,0 +1,573 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import { randomUUID } from 'crypto';
+import { creative, human, secretLike, sensitive } from '../dashboard/jobIntake';
+import { readPortfolioSnapshot } from '../dashboard/portfolioSnapshot';
+import { TicketActionStore, TicketActionView } from '../dashboard/ticketActions';
+import { credential, github, GitHubError, GitHubRequest } from '../dashboard/ticketPublisher';
+import { publishTicketExecutions } from '../dashboard/ticketExecutions';
+import { checkCapacity } from './capacityGate';
+import type { ExecutorConfig, ExecutorProject } from './config';
+import { ACTIVE_STATES, isTerminal, JobSession, JobState, TicketJob, TicketJobStore } from './jobStore';
+import { implementationPrompt, PromptInput, reviewPrompt } from './prompts';
+import { finalJson, killGroup, processStart, runProviderSession, SessionProvider, SessionResult } from './providerSession';
+import { COMPLETED, completeTicket, findTicket, FoundTicket, unfinishedDependencies } from './ticketChange';
+import { JobWorkspace, RunAs, runCommand } from './workspace';
+
+export interface ExecutorDependencies {
+  request?: GitHubRequest;
+  /** Git remote for a repository. Replaced in tests. */
+  remote?: (repository: string) => string;
+  log?: (message: string) => void;
+}
+const HEARTBEAT_MS = 30000;
+const MAX_SESSIONS = 20;
+const MAX_REVIEW_DIFF = 300000;
+const WAIT_MINUTES = 10;
+/** Dashboard agents served by the older one-file lane; taking them here would run a ticket twice. */
+const OTHER_LANE = 'devin-cli';
+
+/** Stops the current step and leaves the job in the given state. */
+class Stop extends Error {
+  constructor(readonly state: JobState, message: string, readonly retryMinutes?: number) { super(message); }
+}
+const message = (e: unknown): string => e instanceof Error ? e.message : String(e);
+
+export class TicketExecutor {
+  private readonly store: TicketJobStore;
+  private readonly request: GitHubRequest;
+  private readonly running = new Map<string, Promise<void>>();
+  private readonly providerQueue = new Map<string, Promise<void>>();
+  private readonly abort = new AbortController();
+  private lock?: number;
+
+  constructor(private readonly config: ExecutorConfig, private readonly dependencies: ExecutorDependencies = {}) {
+    this.store = new TicketJobStore(config.jobDirectory);
+    this.request = dependencies.request || github;
+  }
+  private log(text: string): void { this.dependencies.log?.(text); }
+
+  /** Refreshes the summary read by the remote API. Called on every pass, so its age shows whether the executor is alive. */
+  private publishSnapshot(): void {
+    if (!this.config.executionSnapshotFile) return;
+    try { publishTicketExecutions(this.config.jobDirectory, this.config.executionSnapshotFile); }
+    catch (e) { this.log('The job summary cannot be written: ' + message(e)); }
+  }
+  /** Takes the executor lock and settles what an earlier run left behind. */
+  public start(): void {
+    this.store.initialize();
+    fs.mkdirSync(this.config.workRoot, { recursive: true, mode: 0o711 });
+    const file = path.join(this.config.jobDirectory, 'executor.lock');
+    if (fs.existsSync(file)) {
+      const [pid, started] = fs.readFileSync(file, 'utf8').trim().split(' ');
+      if (Number(pid) > 0 && processStart(Number(pid)) === started && started) throw new Error('Another executor is running');
+      fs.unlinkSync(file);
+    }
+    this.lock = fs.openSync(file, 'wx', 0o640);
+    fs.writeSync(this.lock, process.pid + ' ' + (processStart(process.pid) || ''));
+    for (const job of this.store.list().jobs) {
+      // Work from failed and blocked jobs stays available for inspection for two weeks.
+      if (isTerminal(job) && Date.now() - Date.parse(job.updatedAt) > 14 * 24 * 3600000) fs.rmSync(path.join(this.config.workRoot, job.id), { recursive: true, force: true });
+      let changed = false;
+      for (const session of job.sessions.filter(s => s.state === 'running')) {
+        if (session.pid && session.processStart && processStart(session.pid) === session.processStart) killGroup(session.pid);
+        session.state = 'interrupted';
+        session.finishedAt = session.lastSeenAt;
+        changed = true;
+      }
+      if (ACTIVE_STATES.includes(job.state)) this.store.transition(job, 'interrupted', 'The executor restarted during this step. It will continue from the last saved step.');
+      else if (changed) this.store.save(job);
+    }
+  }
+  public async stop(): Promise<void> {
+    this.abort.abort();
+    await this.settle();
+    this.publishSnapshot();
+    if (this.lock !== undefined) {
+      fs.closeSync(this.lock);
+      fs.unlinkSync(path.join(this.config.jobDirectory, 'executor.lock'));
+      this.lock = undefined;
+    }
+  }
+  public async settle(): Promise<void> { while (this.running.size) await Promise.all([...this.running.values()]); }
+
+  /** One pass: record new requests, then advance every job that can move. */
+  public async tick(): Promise<void> {
+    this.collectRequests();
+    const { jobs, invalid } = this.store.list();
+    if (invalid) this.log(invalid + ' job record(s) cannot be read');
+    for (const job of jobs) {
+      if (this.running.has(job.id)) continue;
+      this.recordUsageAfter(job);
+      if (isTerminal(job) || this.abort.signal.aborted) continue;
+      if (job.notBefore && Date.parse(job.notBefore) > Date.now()) continue;
+      if (job.state === 'needs-owner' && !job.prNumber) continue;
+      const work = this.advance(job).catch(e => this.log('Job ' + job.id + ': ' + message(e))).finally(() => this.running.delete(job.id));
+      this.running.set(job.id, work);
+    }
+    this.publishSnapshot();
+  }
+
+  // ---- Requests -----------------------------------------------------------
+
+  private project(repository: string): ExecutorProject | undefined {
+    return this.config.projects.find(p => p.repository.toLowerCase() === repository.toLowerCase());
+  }
+  private collectRequests(): void {
+    let actions: TicketActionView[] = [];
+    try { actions = new TicketActionStore(this.config.actionsRoot, undefined, this.config.directLane).all(); }
+    catch (e) { this.log('Owner requests cannot be read: ' + message(e)); }
+    let boards: ReturnType<typeof readPortfolioSnapshot> = [];
+    try { boards = readPortfolioSnapshot(this.config.snapshotFile); }
+    catch (e) { this.log('Portfolio snapshot cannot be read: ' + message(e)); }
+
+    const key = (repository: string, ticketPath: string) => repository.toLowerCase() + '\0' + path.posix.basename(ticketPath);
+    const jobs = this.store.list().jobs;
+    const cutoff = Date.parse(this.config.acceptAssignmentsAfter);
+    const latest = new Map<string, TicketActionView>(), comments = new Map<string, TicketActionView[]>();
+    for (const a of actions) {
+      const project = this.project(a.repository);
+      if (!project || !a.ticketPath.startsWith(project.ticketRoot + '/') || Date.parse(a.requestedAt) <= cutoff) continue;
+      const ticketKey = key(a.repository, a.ticketPath);
+      if (a.kind === 'assign') latest.set(ticketKey, a); // Sorted by time, so the newest wins.
+      else comments.set(ticketKey, [...comments.get(ticketKey) || [], a]);
+    }
+    for (const job of jobs) if (!isTerminal(job)) this.applyComments(job, comments.get(key(job.repository, job.ticketPath)) || []);
+    for (const [ticketKey, a] of latest) {
+      if (jobs.some(j => j.requestIds.includes(a.id)) || !this.takes(a)) continue;
+      const project = this.project(a.repository)!;
+      const open = jobs.find(j => !isTerminal(j) && key(j.repository, j.ticketPath) === ticketKey);
+      if (open) { this.reassign(open, a); continue; }
+      const row = boards.find(b => b.repository?.toLowerCase() === a.repository.toLowerCase())?.tickets?.find(t => key(a.repository, t.ticketPath) === ticketKey);
+      const base = path.posix.basename(a.ticketPath, '.md');
+      this.store.create({
+        id: a.id, source: 'assignment', project: project.name, repository: project.repository, ticketId: row?.id || base,
+        ticketPath: a.ticketPath, title: row?.title || base, requestedAgent: a.value === 'orchestrator' ? 'auto' : a.value
+      });
+    }
+    for (const project of this.config.projects.filter(p => p.autoStart)) {
+      const board = boards.find(b => b.repository?.toLowerCase() === project.repository.toLowerCase());
+      if (!board || !(Date.now() - Date.parse(board.asOf) < 60 * 60000)) continue;
+      const ready = new Set(board.ready.map(t => path.posix.basename(t.ticketPath)));
+      for (const t of board.tickets || []) {
+        const ticketKey = key(project.repository, t.ticketPath);
+        // One automatic try per ticket. After that, only an explicit assignment starts it again.
+        if (!ready.has(path.posix.basename(t.ticketPath)) || latest.has(ticketKey) || jobs.some(j => key(j.repository, j.ticketPath) === ticketKey)) continue;
+        this.store.create({
+          id: randomUUID(), source: 'ready-queue', project: project.name, repository: project.repository, ticketId: t.id,
+          // Snapshot paths are relative to the ticket root.
+          ticketPath: project.ticketRoot + '/' + t.ticketPath, title: t.title, requestedAgent: 'auto'
+        });
+      }
+    }
+  }
+  private takes(a: TicketActionView): boolean {
+    if (a.blockedReason || a.value === OTHER_LANE || a.route?.agent === OTHER_LANE) return false;
+    return a.value !== 'auto' || !!a.route || this.config.claimUnroutedAuto === true;
+  }
+  private reassign(job: TicketJob, a: TicketActionView): void {
+    if (this.running.has(job.id)) return; // Applied when the current step ends.
+    job.requestIds.push(a.id);
+    job.requestedAgent = a.value === 'orchestrator' ? 'auto' : a.value;
+    delete job.recommendedProvider;
+    delete job.notBefore;
+    // A new agent does not answer an open question or restart a pull request that waits for its checks.
+    if (job.state === 'paused' || job.state === 'interrupted' || job.state === 'queued') this.store.transition(job, 'queued', 'Reassigned to ' + job.requestedAgent + '.');
+    else { job.events.push({ at: new Date().toISOString(), text: 'Reassigned to ' + job.requestedAgent + '.' }); this.store.save(job); }
+  }
+  private applyComments(job: TicketJob, comments: TicketActionView[]): void {
+    if (job.state !== 'needs-owner' || !job.askedAt || this.running.has(job.id)) return;
+    const answers = comments.filter(c => c.requestedAt >= job.askedAt! && !job.requestIds.includes(c.id));
+    if (!answers.length) return;
+    job.requestIds.push(...answers.map(c => c.id));
+    job.feedback = 'The owner answered:\n' + answers.map(c => c.value).join('\n\n');
+    job.ownerCleared = true;
+    job.next = 'implement';
+    job.attempts = 0;
+    delete job.question;
+    delete job.askedAt;
+    delete job.notBefore;
+    this.store.transition(job, 'queued', 'The owner answered. Work continues.');
+  }
+
+  // ---- One job ------------------------------------------------------------
+
+  private async advance(job: TicketJob): Promise<void> {
+    const project = this.project(job.repository);
+    try {
+      if (!project) throw new Stop('blocked', 'The project is no longer configured for the executor.');
+      const token = credential({ name: project.name, repository: project.repository, credentialFile: project.credentialFile });
+      const query = (method: string, suffix: string, body?: unknown) => this.request(project.repository, token, method, suffix, body);
+      const info = await query('GET', '');
+      if (info.id !== project.repositoryId || String(info.full_name).toLowerCase() !== project.repository.toLowerCase()) throw new Stop('blocked', 'The repository is not the one this project was configured for.');
+      if (info.private !== true && !project.allowPublicRepository) throw new Stop('blocked', 'The repository is public and the project does not allow public work.');
+      if (typeof info.default_branch !== 'string' || !/^[\w./-]+$/.test(info.default_branch)) throw new Error('Unexpected default branch');
+      job.baseBranch = info.default_branch;
+      const workspace = new JobWorkspace(path.join(this.config.workRoot, job.id),
+        this.dependencies.remote?.(project.repository) || 'https://github.com/' + project.repository + '.git', token,
+        this.config.commitAuthor || { name: 'Factory executor', email: 'factory-executor@localhost' });
+      const run = new JobRun(job, project, workspace, query);
+      if (job.state === 'needs-owner') { await this.followPullRequest(run); return; }
+      while (!isTerminal(job) && job.next !== 'ci') {
+        if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
+        if (job.next === 'implement') await this.implement(run);
+        else if (job.next === 'verify') await this.verify(run);
+        else if (job.next === 'review') await this.review(run);
+        else await this.publish(run);
+      }
+      if (!isTerminal(job)) await this.followPullRequest(run);
+    } catch (e) {
+      if (e instanceof Stop) {
+        job.errors = 0;
+        if (e.retryMinutes) job.notBefore = new Date(Date.now() + e.retryMinutes * 60000).toISOString();
+        else delete job.notBefore;
+        if (e.state === 'needs-owner') { job.question = e.message; job.askedAt = new Date().toISOString(); }
+        // A repeated wait is not news; keep the history readable.
+        if (job.state === e.state && job.message === e.message) this.store.save(job);
+        else this.store.transition(job, e.state, e.message);
+      } else {
+        // Network trouble and unexpected local errors are retried a few times, then reported as a failure.
+        job.errors = (job.errors || 0) + 1;
+        job.notBefore = new Date(Date.now() + Math.min(60, 2 ** job.errors) * 60000).toISOString();
+        const text = e instanceof GitHubError ? 'GitHub answered with status ' + e.status + '.' : message(e);
+        this.store.transition(job, job.errors >= 6 ? 'failed' : 'paused', text + (job.errors >= 6 ? ' It did not recover after several tries.' : ' It will be tried again.'));
+      }
+    }
+    if (job.state === 'completed') new JobWorkspace(path.join(this.config.workRoot, job.id), '', undefined, { name: '', email: '' }).remove();
+  }
+
+  private loadTicket(run: JobRun, sha: string): { found: FoundTicket; files: string[]; prompt: PromptInput } {
+    const { job, project, workspace } = run;
+    const files = workspace.list(sha, project.ticketRoot).filter(f => f.endsWith('.md'));
+    const found = findTicket(files, project.ticketRoot, job.ticketPath, f => workspace.read(sha, f));
+    if (!found) throw new Stop('blocked', 'The ticket is not on the default branch, or several files share its name.');
+    if (Buffer.byteLength(found.markdown) > 60000) throw new Stop('blocked', 'The ticket is too large to hand to an agent.');
+    const context = project.contextFile ? fs.readFileSync(project.contextFile, 'utf8').slice(0, 20000) : undefined;
+    return { found, files, prompt: { project: project.name, ticketPath: found.path, ticket: found.ticket, markdown: found.markdown, context, feedback: job.feedback } };
+  }
+  /** Decides before any usage is spent whether this ticket is routine work. */
+  private triage(run: JobRun, found: FoundTicket, files: string[]): void {
+    const { job, project } = run, t = found.ticket;
+    job.ticketPath = found.path;
+    job.ticketId = t.id;
+    job.title = t.title;
+    if (COMPLETED.test(found.column) || /^(?:completed?|done)$/i.test(t.status)) throw new Stop('blocked', 'The ticket is already completed on the default branch.');
+    const waiting = unfinishedDependencies(t.dependsOn, files, project.ticketRoot);
+    if (waiting.length) throw new Stop('paused', 'Waiting for ' + waiting.join(', ') + '.', WAIT_MINUTES);
+    if (secretLike(found.markdown)) throw new Stop('blocked', 'The ticket appears to contain a secret. Remove and revoke it, then assign the ticket again.');
+    const outstanding = [t.title, ...t.acceptanceCriteria.filter(c => !c.done).map(c => c.text)].join('\n');
+    const authorization = sensitive.test([outstanding, t.summary, t.description].join('\n'));
+    if (authorization || human.test(outstanding) || creative.test(outstanding)) job.ownerReviewReason = authorization ? 'The ticket touches production, spending or credentials.' : 'The ticket includes a visual or product decision.';
+    if (authorization && !job.ownerCleared) throw new Stop('needs-owner', 'This ticket mentions production, spending or credentials. Should an agent prepare the change? It would stop at a pull request.');
+  }
+
+  // ---- Sessions -----------------------------------------------------------
+
+  private candidates(project: ExecutorProject): SessionProvider[] { return project.providers.map(id => this.config.providers.find(p => p.id === id)!); }
+  private capacity(p: SessionProvider) { return checkCapacity(this.config.capacityFile, p, this.config.capacityMaxAgeMinutes ?? 30); }
+
+  private implementer(job: TicketJob, project: ExecutorProject): SessionProvider {
+    const all = this.candidates(project), chosen = job.requestedAgent === 'auto' ? undefined : all.find(p => p.id === job.requestedAgent);
+    const available = (except?: string) => all.find(p => p.id !== except && this.capacity(p).allowed);
+    delete job.recommendedProvider;
+    const pause = (why: string, except?: string): never => {
+      const other = available(except);
+      job.recommendedProvider = other?.id;
+      throw new Stop('paused', why + (other ? ' ' + other.id + ' has included usage left; assign the ticket to it to continue.' : ' No other approved agent has included usage left.'), WAIT_MINUTES);
+    };
+    if (job.requestedAgent !== 'auto') {
+      if (!chosen) return pause(job.requestedAgent + ' is not connected to the executor for this project.');
+      const check = this.capacity(chosen);
+      return check.allowed ? chosen : pause(chosen.id + ' is paused: ' + check.reason, chosen.id);
+    }
+    const current = all.find(p => p.id === job.provider);
+    if (current && this.capacity(current).allowed) return current;
+    return available() || pause('No approved agent has confirmed included usage. ' + all.map(p => p.id + ': ' + this.capacity(p).reason).join(' '));
+  }
+  /** A different provider reviews when one is available; otherwise a new session of the same one. */
+  private reviewer(job: TicketJob, project: ExecutorProject): SessionProvider {
+    const all = this.candidates(project), order = [...all.filter(p => p.id !== job.provider), ...all.filter(p => p.id === job.provider)];
+    const found = order.find(p => this.capacity(p).allowed);
+    if (!found) throw new Stop('paused', 'The change is ready for review, but no approved agent has confirmed included usage.', WAIT_MINUTES);
+    return found;
+  }
+  private async session(job: TicketJob, provider: SessionProvider, role: JobSession['role'], cwd: string, prompt: string, resume?: string): Promise<{ result: SessionResult; record: JobSession }> {
+    if (job.sessions.length >= MAX_SESSIONS) throw new Stop('failed', 'The job reached its limit of ' + MAX_SESSIONS + ' sessions.');
+    // One session per provider at a time, so two jobs cannot both spend the last of an allowance.
+    const previous = this.providerQueue.get(provider.id) || Promise.resolve();
+    let release!: () => void;
+    const slot = new Promise<void>(r => { release = r; });
+    this.providerQueue.set(provider.id, previous.then(() => slot));
+    await previous;
+    try {
+      if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
+      const usageBefore = this.capacity(provider);
+      if (!usageBefore.allowed) throw new Stop('paused', provider.id + ' is paused: ' + usageBefore.reason, WAIT_MINUTES);
+      const now = new Date().toISOString();
+      const record: JobSession = { role, provider: provider.id, model: provider.model, sessionId: null, state: 'running', startedAt: now, lastSeenAt: now, usageBefore };
+      job.sessions.push(record);
+      this.store.transition(job, role === 'review' ? 'reviewing' : 'implementing', provider.id + (role === 'review' ? ' is reviewing the change.' : ' is working on the ticket.'));
+      let saved = Date.now();
+      const beat = () => { record.lastSeenAt = new Date().toISOString(); saved = Date.now(); this.store.save(job); };
+      const timer = setInterval(beat, HEARTBEAT_MS);
+      let result: SessionResult;
+      try {
+        result = await runProviderSession({ provider, cwd, prompt, access: role === 'review' ? 'read-only' : 'write', resumeSessionId: resume },
+          pid => { record.pid = pid; record.processStart = processStart(pid); this.store.save(job); },
+          progress => {
+            const first = !record.sessionId && !!progress.sessionId;
+            Object.assign(record, progress);
+            if (first || Date.now() - saved > 2000) beat();
+          }, this.abort.signal);
+      } finally { clearInterval(timer); }
+      record.finishedAt = record.lastSeenAt = new Date().toISOString();
+      record.sessionId = result.sessionId;
+      record.lastMessage = result.text.slice(0, 4000) || undefined;
+      record.usage = result.usage;
+      record.error = result.error;
+      record.state = result.ok ? 'completed' : this.abort.signal.aborted || result.limitReached ? 'interrupted' : 'failed';
+      this.store.save(job);
+      if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
+      if (result.limitReached) throw new Stop('paused', provider.id + ' reached its included usage limit during the session.', WAIT_MINUTES * 3);
+      return { result, record };
+    } finally { release(); }
+  }
+  /** The snapshot refreshes on its own schedule; only a reading taken after the session counts. */
+  private recordUsageAfter(job: TicketJob): void {
+    let changed = false;
+    for (const s of job.sessions) {
+      if (!s.finishedAt || s.usageAfter || Date.now() - Date.parse(s.finishedAt) > 24 * 3600000) continue;
+      const provider = this.config.providers.find(p => p.id === s.provider);
+      const check = provider && this.capacity(provider);
+      if (check?.observedAt && Date.parse(check.observedAt) >= Date.parse(s.finishedAt)) { s.usageAfter = check; changed = true; }
+    }
+    if (changed) this.store.save(job);
+  }
+
+  // ---- Steps --------------------------------------------------------------
+
+  private async implement(run: JobRun): Promise<void> {
+    const { job, project, workspace } = run;
+    const latest = workspace.fetchBase(job.baseBranch!);
+    // Work in progress stays on the base it started from; the merge step brings in newer commits.
+    const base = job.mergeParent || (job.headSha ? job.baseSha! : latest);
+    const { found, files, prompt } = this.loadTicket(run, base);
+    if (!job.headSha) this.triage(run, found, files);
+    job.baseSha = base;
+    if (job.mergeParent) {
+      const conflicts = workspace.mergeBase(job.headSha!, job.mergeParent, project.ticketRoot, this.config.providers.find(p => p.id === job.provider)!);
+      if (!conflicts.length) { this.commit(run, found, files, job.mergeSummary || 'Merged the default branch.', []); return; }
+    }
+    const maxAttempts = this.config.maxAttempts ?? 3;
+    if (job.attempts >= maxAttempts) throw new Stop('failed', 'The ticket was not finished after ' + maxAttempts + ' attempts. ' + (job.feedback || '').slice(0, 500));
+    const provider = this.implementer(job, project);
+    job.provider = provider.id;
+    const owner: RunAs = provider;
+    const previous = [...job.sessions].reverse().find(s => s.role === 'implementation');
+    const resume = previous?.provider === provider.id && previous.sessionId && previous.state !== 'failed' ? previous.sessionId : undefined;
+    const keep = !!resume && job.workTree === provider.id && fs.existsSync(workspace.tree('work'));
+    let conflicts: string[] = [];
+    if (job.mergeParent) {
+      conflicts = workspace.mergeBase(job.headSha!, job.mergeParent, project.ticketRoot, owner);
+      prompt.feedback = 'The default branch changed the same code. Resolve the conflict markers in these files, keeping both intentions:\n' + conflicts.join('\n') + (job.feedback ? '\n\n' + job.feedback : '');
+    } else if (!keep) {
+      const tree = workspace.materialize(job.headSha || base, 'work', owner);
+      await this.commands(job, project, 'setup', tree, owner);
+    }
+    job.workTree = provider.id;
+    const { result, record } = await this.session(job, provider, 'implementation', workspace.tree('work'), implementationPrompt(prompt, !!resume), resume);
+    job.attempts++;
+    if (!result.ok) {
+      this.store.transition(job, 'interrupted', 'The session failed: ' + result.error);
+      if (job.attempts >= maxAttempts) throw new Stop('failed', 'The session failed: ' + result.error);
+      return; // The next attempt starts a new session in a fresh workspace.
+    }
+    const answer = finalJson(result.text) || {};
+    const summary = typeof answer.summary === 'string' && answer.summary.trim() ? answer.summary.trim().slice(0, 2000) : result.text.trim().slice(0, 500);
+    if (answer.status === 'needs-owner') throw new Stop('needs-owner', (typeof answer.question === 'string' && answer.question.trim() || summary || 'The agent needs a decision.').slice(0, 1000));
+    if (answer.status === 'blocked') throw new Stop('blocked', summary || 'The agent could not do the work.');
+    delete job.feedback;
+    record.lastMessage = summary;
+    this.commit(run, found, files, summary, conflicts);
+  }
+  private commit(run: JobRun, found: FoundTicket, files: string[], summary: string, conflicts: string[]): void {
+    const { job, project, workspace } = run, base = job.baseSha!;
+    const ticket = completeTicket(found, files, project.ticketRoot, job.provider!, secretLike(summary) ? '' : summary, new Date().toISOString().slice(0, 10));
+    const parents = [job.headSha || base, ...(job.mergeParent ? [job.mergeParent] : [])];
+    const made = workspace.commit({ base, parents, ticketRoot: project.ticketRoot, ticket, message: found.ticket.id + ': ' + found.ticket.title + '\n\nFactory-Job: ' + job.id + '\n' });
+    if (!made.sha) {
+      job.feedback = 'No project file was changed. Make the change the ticket asks for, or explain why it is blocked.';
+      this.store.save(job);
+      return;
+    }
+    if (conflicts.length && workspace.hasConflictMarkers(made.sha, conflicts)) {
+      job.feedback = 'Conflict markers were left in the files.';
+      this.store.save(job);
+      return;
+    }
+    if (made.files.some(f => f.toLowerCase().startsWith('.github/')) && !project.allowWorkflowChanges) throw new Stop('blocked', 'The change edits files in .github, which this project does not allow agents to do.');
+    const added = workspace.diff(base, made.sha, project.ticketRoot).split('\n').filter(l => l.startsWith('+')).join('\n');
+    if (secretLike(added)) throw new Stop('blocked', 'The change appears to contain a secret. Nothing was pushed.');
+    job.headSha = made.sha;
+    job.mergeSummary = summary;
+    delete job.mergeParent;
+    delete job.verification;
+    job.next = 'verify';
+    this.store.save(job);
+  }
+  /** Runs commands in order and reports the first failure. */
+  private async commands(job: TicketJob, project: ExecutorProject, kind: 'setup' | 'verify', cwd: string, as: RunAs): Promise<{ command: string; exitCode: number; output: string }[]> {
+    const results = [];
+    for (const argv of project[kind] || []) {
+      const beat = setInterval(() => this.store.save(job), HEARTBEAT_MS);
+      const r = await runCommand(argv, cwd, as, project.commandTimeoutMinutes ?? 30, this.abort.signal).finally(() => clearInterval(beat));
+      if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
+      results.push({ command: argv.join(' '), ...r });
+      if (r.exitCode !== 0) {
+        if (kind === 'setup') throw new Error('Setup command failed: ' + argv.join(' ') + '. ' + r.output.slice(-400));
+        break;
+      }
+    }
+    return results;
+  }
+  private async verify(run: JobRun): Promise<void> {
+    const { job, project, workspace } = run;
+    if (project.verify?.length) {
+      this.store.transition(job, 'verifying', 'Running the project checks on a clean checkout.');
+      const as = this.config.commandRunner || this.config.providers.find(p => p.id === job.provider)!;
+      const tree = workspace.materialize(job.headSha!, 'verify', as);
+      await this.commands(job, project, 'setup', tree, as);
+      const results = await this.commands(job, project, 'verify', tree, as), failed = results.find(r => r.exitCode !== 0);
+      job.verification = { passed: !failed, headSha: job.headSha!, checkedAt: new Date().toISOString(), commands: results.map(r => ({ command: r.command, exitCode: r.exitCode })) };
+      if (failed) {
+        job.feedback = 'This check failed with exit code ' + failed.exitCode + ': ' + failed.command + '\n\n' + failed.output.slice(-8000);
+        job.next = 'implement';
+        this.store.save(job);
+        return;
+      }
+    }
+    // A clean merge of the default branch does not change what was reviewed.
+    const patchId = workspace.patchId(job.baseSha!, job.headSha!, project.ticketRoot);
+    if (job.review?.approved && job.review.patchId === patchId) { job.review.headSha = job.headSha!; job.next = 'publish'; }
+    else job.next = 'review';
+    this.store.save(job);
+  }
+  private async review(run: JobRun): Promise<void> {
+    const { job, project, workspace } = run;
+    const provider = this.reviewer(job, project), { prompt } = this.loadTicket(run, job.baseSha!);
+    const diff = workspace.diff(job.baseSha!, job.headSha!);
+    if (diff.length > MAX_REVIEW_DIFF) throw new Stop('blocked', 'The change is too large for a reliable review. Split the ticket.');
+    const tree = workspace.materialize(job.headSha!, 'review', provider);
+    const { result, record } = await this.session(job, provider, 'review', tree, reviewPrompt(prompt, diff));
+    const verdict = result.ok ? finalJson(result.text) : undefined;
+    if (typeof verdict?.approved !== 'boolean') {
+      job.reviewFailures = (job.reviewFailures || 0) + 1;
+      this.store.transition(job, 'interrupted', 'The review gave no verdict: ' + (result.error || 'the answer could not be read.'));
+      if (job.reviewFailures >= 3) throw new Stop('failed', 'Three reviews ended without a verdict.');
+      return;
+    }
+    const findings = (Array.isArray(verdict.findings) ? verdict.findings : []).filter((f: unknown) => typeof f === 'string').slice(0, 30).map((f: string) => f.slice(0, 1000));
+    job.review = {
+      approved: verdict.approved, headSha: job.headSha!, checkedAt: new Date().toISOString(), sessionId: record.sessionId!,
+      patchId: workspace.patchId(job.baseSha!, job.headSha!, project.ticketRoot), findings
+    };
+    if (verdict.approved) job.next = 'publish';
+    else { job.feedback = 'The independent review found these problems:\n- ' + (findings.join('\n- ') || 'No details were given.'); job.next = 'implement'; }
+    this.store.save(job);
+  }
+  private async publish(run: JobRun): Promise<void> {
+    const { job, project, workspace, query } = run;
+    if (!job.review?.approved || job.review.headSha !== job.headSha) throw new Stop('failed', 'The change was not reviewed in its current form.');
+    if (project.verify?.length && (!job.verification?.passed || job.verification.headSha !== job.headSha)) throw new Stop('failed', 'The change was not tested in its current form.');
+    workspace.push(job.headSha!, job.branch);
+    const owner = project.repository.split('/')[0];
+    const existing = await query('GET', '/pulls?state=all&head=' + encodeURIComponent(owner + ':' + job.branch));
+    const pr = existing.find((p: any) => p.head?.ref === job.branch) || await query('POST', '/pulls', { title: job.ticketId + ': ' + job.title, head: job.branch, base: job.baseBranch, body: this.pullRequestBody(job) });
+    if (!Number.isSafeInteger(pr.number)) throw new Error('GitHub did not return a pull request number');
+    job.prNumber = pr.number;
+    job.prUrl = 'https://github.com/' + project.repository + '/pull/' + pr.number;
+    job.ciSince = new Date().toISOString();
+    job.next = 'ci';
+    job.errors = 0;
+    this.store.transition(job, 'awaiting-ci', 'Pull request ' + pr.number + ' is open.');
+  }
+  private pullRequestBody(job: TicketJob): string {
+    const session = (role: JobSession['role']) => [...job.sessions].reverse().find(s => s.role === role && s.state === 'completed');
+    const implementation = session('implementation'), review = session('review');
+    return [
+      job.mergeSummary && !secretLike(job.mergeSummary) ? job.mergeSummary : '', '',
+      'Ticket: `' + job.ticketPath + '`', 'Factory job: `' + job.id + '`',
+      implementation ? 'Implementation: ' + implementation.provider + ', session `' + implementation.sessionId + '`' : '',
+      review ? 'Independent review: ' + review.provider + ', session `' + review.sessionId + '`, approved' : '',
+      job.verification ? 'Checks run: ' + job.verification.commands.map(c => '`' + c.command + '` (exit ' + c.exitCode + ')').join(', ') : 'Checks run: none locally; this project relies on GitHub checks.',
+      job.ownerReviewReason ? '\nOwner review: ' + job.ownerReviewReason : ''
+    ].join('\n');
+  }
+
+  // ---- Pull request -------------------------------------------------------
+
+  private async followPullRequest(run: JobRun): Promise<void> {
+    const { job, project, workspace, query } = run;
+    const pr = await query('GET', '/pulls/' + job.prNumber);
+    if (pr.merged === true) {
+      job.mergeSha = pr.merge_commit_sha;
+      delete job.question;
+      this.store.transition(job, 'completed', 'Pull request ' + job.prNumber + ' is merged.');
+      return;
+    }
+    if (pr.state === 'closed') throw new Stop('blocked', 'Pull request ' + job.prNumber + ' was closed without merging.');
+    if (job.state === 'needs-owner') { job.notBefore = new Date(Date.now() + 5 * 60000).toISOString(); this.store.save(job); return; }
+    if (pr.head?.sha !== job.headSha) throw new Stop('needs-owner', 'Somebody else changed the pull request branch. Please review and merge it.');
+
+    const waitedTooLong = Date.now() - Date.parse(job.ciSince!) > (project.ciTimeoutMinutes ?? 120) * 60000;
+    const wait = (why: string): never => {
+      if (waitedTooLong) throw new Stop('needs-owner', why + ' This has taken longer than the project allows. Please look at the pull request.');
+      throw new Stop('awaiting-ci', why, 1);
+    };
+    const checks = await this.checks(project, job.headSha!, query);
+    if (checks.failed.length) {
+      job.feedback = 'GitHub checks failed on the pull request:\n' + checks.failed.join('\n');
+      job.next = 'implement';
+      throw new Stop('queued', 'GitHub checks failed. The agent will fix them.');
+    }
+    if (checks.unclear.length) throw new Stop('needs-owner', 'These GitHub checks ended without a pass or a failure: ' + checks.unclear.join(', ') + '. Please look at the pull request.');
+    if (checks.pending.length) wait('Waiting for GitHub checks: ' + checks.pending.join(', ') + '.');
+    if (pr.mergeable_state === 'dirty' || pr.mergeable_state === 'behind') {
+      job.mergeParent = workspace.fetchBase(job.baseBranch!);
+      job.next = 'implement';
+      throw new Stop('queued', 'The default branch moved. The change is being updated.');
+    }
+    if (job.ownerReviewReason) throw new Stop('needs-owner', job.ownerReviewReason + ' Reviewed and tested; please look at the pull request and merge it, or comment on the ticket with changes.');
+    if (project.merge === 'owner') throw new Stop('needs-owner', 'Reviewed and tested. This project leaves merging to you.');
+    if (!['clean', 'unstable', 'has_hooks'].includes(pr.mergeable_state)) wait('GitHub does not allow the merge yet (' + pr.mergeable_state + ').');
+    let merged: any;
+    try { merged = await query('PUT', '/pulls/' + job.prNumber + '/merge', { sha: job.headSha, merge_method: project.mergeMethod || 'squash' }); }
+    catch (e) {
+      if (e instanceof GitHubError && [405, 409, 422].includes(e.status)) wait('GitHub refused the merge (status ' + e.status + ').');
+      throw e;
+    }
+    if (merged?.merged !== true) wait('GitHub did not confirm the merge.');
+    job.mergeSha = merged.sha;
+    this.store.transition(job, 'completed', 'Pull request ' + job.prNumber + ' is merged.');
+  }
+  private async checks(project: ExecutorProject, sha: string, query: JobRun['query']): Promise<{ pending: string[]; failed: string[]; unclear: string[] }> {
+    const pending: string[] = [], failed: string[] = [], unclear: string[] = [];
+    if (!project.requiredChecks?.length) return { pending, failed, unclear };
+    const runs = (await query('GET', '/commits/' + sha + '/check-runs?per_page=100&filter=latest')).check_runs || [];
+    const statuses = (await query('GET', '/commits/' + sha + '/status?per_page=100')).statuses || [];
+    for (const name of project.requiredChecks) {
+      const matching = runs.filter((r: any) => r.name === name), status = statuses.find((s: any) => s.context === name);
+      const bad = matching.find((r: any) => r.status === 'completed' && r.conclusion !== 'success');
+      if (bad && bad.conclusion !== 'failure') unclear.push(name + ' (' + bad.conclusion + ')');
+      else if (bad) failed.push(name + ': ' + bad.conclusion + (bad.output?.summary ? '\n' + String(bad.output.summary).slice(0, 4000) : ''));
+      else if (status && ['failure', 'error'].includes(status.state)) failed.push(name + ': ' + (status.description || status.state));
+      else if (!(matching.length || status) || matching.some((r: any) => r.status !== 'completed') || status?.state === 'pending') pending.push(name);
+    }
+    return { pending, failed, unclear };
+  }
+}
+
+class JobRun {
+  constructor(readonly job: TicketJob, readonly project: ExecutorProject, readonly workspace: JobWorkspace,
+    readonly query: (method: string, suffix: string, body?: unknown) => Promise<any>) {}
+}

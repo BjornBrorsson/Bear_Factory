@@ -13,6 +13,7 @@ import { readTicketTriage, TicketTriage } from './ticketTriage';
 import { readExecutionJobs } from './jobVisibility';
 import { readReviewEvidenceConfig, readReviewEvidence, readReviewAttachment, requestReviewQuestion } from './reviewEvidenceStore';
 import { readScopePlans } from './scopePlanVisibility';
+import { readTicketExecutions } from './ticketExecutions';
 import { FactoryAccessVerifier, FactoryDraftStore, readControlConfig, readMachineControlConfig, readControlJson, KeyFetcher } from './factoryControl';
 
 export interface FactoryDashboardOptions {
@@ -25,6 +26,8 @@ export interface FactoryDashboardOptions {
   codePublications?: string;
   codeTests?: string;
   scopePlans?: string;
+  /** Job directory of the ticket executor. */
+  ticketExecutions?: string;
   publishQueue?: string;
   publishResults?: string;
   directTicketLane?: DirectTicketLaneConfig;
@@ -160,6 +163,7 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
     if (pathname === '/') return send(dashboardHtml, 'text/html');
     if (pathname === '/styles.css') return send(dashboardCss, 'text/css');
     if (pathname === '/app.js') return send(dashboardJs, 'application/javascript');
+    if (pathname === '/api/executions') return send(JSON.stringify(readTicketExecutions(options.ticketExecutions)), 'application/json');
     if (pathname !== '/api/overview') return send('Not found', 'text/plain', 404);
     let daemon: any = { running: false };
     let boards: BoardPlan[] = [];
@@ -198,7 +202,10 @@ export async function startFactoryDashboard(options: FactoryDashboardOptions): P
     const scopePlans=readScopePlans(options.scopePlans,boards,[options.jobDirectory,options.codeResults,options.codePublications,options.codeTests,options.publishQueue,options.publishResults].filter((d):d is string=>!!d));
     if(scopePlans.configured&&!scopePlans.available)warnings.push('Scope suggestion metadata unavailable.');
     if(scopePlans.partial||scopePlans.invalidRecords)warnings.push('Scope suggestion metadata is partial; unsafe or invalid records were omitted.');
-    send(JSON.stringify({ capacity, sessions, triage, executionJobs, scopePlans, generatedAt: Date.now(), mode: control ? 'supervised-drafts' : 'read-only', controlEnabled: !!control, daemon, boards, warning: warnings.join(' ') || undefined }), 'application/json');
+    const ticketExecutions = readTicketExecutions(options.ticketExecutions);
+    if (ticketExecutions.configured && !ticketExecutions.available) warnings.push('Ticket job records unavailable.');
+    if (ticketExecutions.invalidRecords) warnings.push('One or more ticket job records could not be read.');
+    send(JSON.stringify({ capacity, sessions, triage, executionJobs, scopePlans, ticketExecutions, generatedAt: Date.now(), mode: control ? 'supervised-drafts' : 'read-only', controlEnabled: !!control, daemon, boards, warning: warnings.join(' ') || undefined }), 'application/json');
   });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
