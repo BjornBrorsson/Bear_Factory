@@ -1,5 +1,5 @@
 import { checkCapacity, rememberReadings } from './capacityGate';
-import { workLogText } from './ticketChange';
+import { takenIds, workLogText } from './ticketChange';
 import * as assert from 'node:assert/strict';
 import * as cp from 'child_process';
 import * as fs from 'fs';
@@ -537,6 +537,26 @@ inWorld('work that a cloud session pushed after its job failed is taken over', b
   assert.ok(w.calls()[1].prompt.includes('unfinished, unreviewed work'));
   assert.equal(w.git('show', job.branch + ':value.txt'), '2');
   assert.equal(w.calls().length, 3);
+});
+inWorld('new tickets that a ticket asks for are kept; other board edits are not', basic, async w => {
+  w.action('assign', 'codex', PATH);
+  const draft = 'Tickets/Needs further specification/DEM-9_follow-up.md';
+  w.plan({ write: { 'value.txt': '2\n', 'Tickets/Ready/DEM-2_copy.md': '# Copy', [PATH]: 'forged', 'Tickets/Ready/note.txt': 'x' } },
+    { write: { [draft]: '# DEM-9: Follow-up\n' } }, APPROVE);
+  const first = await w.run();
+  assert.ok(w.calls()[1].prompt.includes('already have: DEM-2'), first.message);
+  assert.equal(first.state, 'failed'); // The colliding file is still there, so the agent is asked again until its attempts are used.
+  w.action('assign', 'codex', PATH);
+  w.plan({ write: { 'value.txt': '2\n', [draft]: '# DEM-9: Follow-up\n', [PATH]: 'forged', 'Tickets/Ready/note.txt': 'x' } }, APPROVE);
+  const job = await w.run();
+  assert.equal(job.state, 'completed', job.message);
+  assert.equal(w.git('show', 'main:' + draft), '# DEM-9: Follow-up');
+  assert.ok(w.calls()[w.calls().length - 1].prompt.includes('DEM-9: Follow-up'));
+  const board = w.git('ls-tree', '-r', '--name-only', 'main', 'Tickets/');
+  assert.ok(!board.includes('note.txt') && !w.git('show', 'main:Tickets/Completed/DEM-2_value.md').includes('forged'));
+});
+test('a new ticket may not reuse an ID', () => {
+  assert.deepEqual(takenIds(['T/a/FEAT-9_x.md', 'T/a/feat-2_y.md', 'T/a/FEAT-9_z.md', 'T/a/notes.md'], ['T/b/FEAT-2_old.md', 'T/b/README.md']), ['FEAT-2', 'FEAT-9']);
 });
 inWorld('a killed process continues in its session, but not for ever', basic, async w => {
   w.action('assign', 'codex', PATH);

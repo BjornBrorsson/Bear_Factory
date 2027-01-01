@@ -32,6 +32,13 @@ export function workLogText(summary: string, max = MAX_WORK_LOG): string {
   const head = text.slice(0, max - 4), sentence = Math.max(...['. ', '! ', '? '].map(e => head.lastIndexOf(e)));
   return sentence > max / 2 ? head.slice(0, sentence + 1) : head.slice(0, head.lastIndexOf(' ') > 0 ? head.lastIndexOf(' ') : head.length) + ' ...';
 }
+/** IDs at the start of new ticket file names that another ticket already has. */
+export function takenIds(added: string[], existing: string[]): string[] {
+  const id = (f: string) => /^[a-z][a-z0-9]*-\d+/i.exec(path.posix.basename(f))?.[0].toUpperCase();
+  const seen = new Set(existing.map(id)), taken = new Set<string>();
+  for (const f of added) { const v = id(f); if (v && seen.has(v)) taken.add(v); seen.add(v); }
+  return [...taken];
+}
 /** The ticket as it should read once the job's pull request is merged. */
 export function completeTicket(found: FoundTicket, files: string[], root: string, agent: string, summary: string, date: string): { from: string; to: string; markdown: string } {
   const column = files.map(f => columnOf(f, root)).find(c => COMPLETED.test(c)) || 'Completed';

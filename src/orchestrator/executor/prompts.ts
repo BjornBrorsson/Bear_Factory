@@ -2,6 +2,7 @@ import type { Ticket } from '../../types';
 
 export interface PromptInput { project: string; ticketPath: string; ticket: Ticket; markdown: string; context?: string; feedback?: string; }
 const MAX_FEEDBACK = 12000;
+const BOARD = 'Do not change, move or delete existing files in the ticket board: the executor updates the ticket and drops such edits. Add new ticket files only if the ticket asks for them, as .md files with IDs that no other ticket has.';
 
 export function implementationPrompt(input: PromptInput, resumed: boolean): string {
   const contract = [
@@ -17,7 +18,7 @@ export function implementationPrompt(input: PromptInput, resumed: boolean): stri
     'Implement one ticket for the project ' + input.project + '. The current directory holds the project files.', '',
     'First read AGENTS.md, CLAUDE.md and the project documents they point to, where they exist, and follow them.',
     'Find missing technical context in the code yourself. Keep the change to what the ticket needs. For a bug, add a test that fails without the fix where the project has tests.',
-    'Do not commit, push, publish, deploy, buy anything or change credentials. There is no Git history here; the executor commits your files. Do not edit files in the ticket board: the executor updates the ticket.', '',
+    'Do not commit, push, publish, deploy, buy anything or change credentials. There is no Git history here; the executor commits your files. ' + BOARD, '',
     ...(input.context ? ['Project instructions:', '', input.context, ''] : []),
     'Ticket ' + input.ticketPath + ':', '', input.markdown, '', ...feedback, ...contract
   ].join('\n');
@@ -30,7 +31,7 @@ export function cloudPrompt(input: PromptInput, work: CloudWork, resumed: boolea
     'Repository: ' + work.repository + '. Fetch and check out the existing branch ' + work.branch + '. It starts at commit ' + work.from + ' and holds the current state of the work. Bring over anything you have not pushed yet.',
     ...(work.merge ? ['Merge commit ' + work.merge + ' from ' + work.baseBranch + ' into it and resolve the conflicts, keeping both intentions.'] : []),
     'Commit to that branch and push it to the same name, without force. Do not open a pull request, do not push to any other branch and do not merge into ' + work.baseBranch + '. The executor tests and reviews your branch and opens the pull request.',
-    'Do not publish, deploy, buy anything or change credentials. Do not edit files in the ticket board: the executor updates the ticket.', ''
+    'Do not publish, deploy, buy anything or change credentials. ' + BOARD, ''
   ];
   if (resumed && input.feedback) branch.push('If only your summary needs a correction, push nothing and give the complete corrected summary.', '');
   const text = implementationPrompt(input, resumed);

@@ -4,6 +4,7 @@ import * as path from 'path';
 import { killGroup, runnerEnvironment } from './providerSession';
 
 export interface RunAs { uid?: number; gid?: number; home: string; path?: string; }
+const MAX_NEW_TICKETS = 30;
 export interface CommandResult { exitCode: number; output: string; }
 /** Repositories use SHA-1 or SHA-256 object names. */
 const SHA = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
@@ -99,6 +100,7 @@ export class JobWorkspace {
   /**
    * Commits the work tree. Ticket files always come from the base commit plus
    * the executor's own change, so an agent cannot mark its own ticket done.
+   * New ticket files are kept: some tickets ask for follow-up tickets.
    */
   public commit(options: { base: string; parents: string[]; ticketRoot: string; ticket: { from: string; to: string; markdown: string }; message: string }): { sha: string; files: string[] } {
     const tree = this.tree('work'), { base, ticketRoot, ticket } = options;
@@ -106,8 +108,11 @@ export class JobWorkspace {
     this.git(['add', '-A', '--', '.'], { tree });
     // A merge can bring in files that are tracked although an ignore rule matches them; 'add' would drop those.
     for (const parent of options.parents.slice(1)) this.git(['update-index', '-z', '--add', '--remove', '--stdin'], { tree, input: this.git(['ls-tree', '-r', '-z', '--name-only', parent]) });
+    const existing = new Set(this.list(base, ticketRoot).map(f => path.posix.basename(f).toLowerCase()));
+    const added = this.git(['ls-files', '-s', '-z', '--', ticketRoot + '/'], { tree }).split('\0').map(l => /^100(?:644|755) ([a-f0-9]+) 0\t(.+\.md)$/s.exec(l)).filter((m): m is RegExpExecArray => !!m && !existing.has(path.posix.basename(m[2]).toLowerCase())).slice(0, MAX_NEW_TICKETS);
     this.git(['rm', '-r', '-q', '-f', '--cached', '--ignore-unmatch', '--', ticketRoot], { tree });
     this.git(['read-tree', '--prefix=' + ticketRoot + '/', base + ':' + ticketRoot]);
+    if (added.length) this.git(['update-index', '-z', '--add', '--index-info'], { tree, input: added.map(m => '100644 ' + m[1] + '\t' + m[2] + '\0').join('') });
     const files = this.git(['diff', '--cached', '--name-only', '--no-renames', '-z', base, '--']).split('\0').filter(Boolean);
     if (!files.length) return { sha: '', files };
     const blob = this.git(['hash-object', '-w', '--stdin'], { input: ticket.markdown }).trim();
@@ -122,9 +127,15 @@ export class JobWorkspace {
   public diff(base: string, head: string, ticketRoot?: string): string {
     return this.git(['diff', '--no-ext-diff', '--no-textconv', '--no-color', base, head, '--', '.', ...(ticketRoot ? [':(exclude)' + ticketRoot] : [])]);
   }
+  /** Ticket files in a commit whose names the base does not know in any column. */
+  public newTickets(base: string, head: string, ticketRoot: string): string[] {
+    const existing = new Set(this.list(base, ticketRoot).map(f => path.posix.basename(f).toLowerCase()));
+    return this.list(head, ticketRoot).filter(f => !existing.has(path.posix.basename(f).toLowerCase()));
+  }
   /** Identifies a change independent of the commit it sits on. */
   public patchId(base: string, head: string, ticketRoot: string): string {
-    return this.git(['patch-id', '--stable'], { input: this.diff(base, head, ticketRoot) }).trim().split(/\s/)[0];
+    const tickets = this.newTickets(base, head, ticketRoot).map(f => this.git(['rev-parse', head + ':' + f]).trim() + ' ' + f);
+    return [this.git(['patch-id', '--stable'], { input: this.diff(base, head, ticketRoot) }).trim().split(/\s/)[0], ...tickets].join('\n');
   }
   public hasConflictMarkers(sha: string, files: string[]): boolean {
     return files.some(f => /^(?:<<<<<<< |>>>>>>> )/m.test(this.git(['cat-file', 'blob', sha + ':' + f], { allowFailure: true })));

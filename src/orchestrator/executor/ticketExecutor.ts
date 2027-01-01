@@ -11,7 +11,7 @@ import type { ExecutorConfig, ExecutorProject } from './config';
 import { ACTIVE_STATES, isTerminal, JobSession, JobState, TicketJob, TicketJobStore } from './jobStore';
 import { cloudPrompt, implementationPrompt, PromptInput, reviewPrompt } from './prompts';
 import { finalJson, killGroup, processStart, runProviderSession, SessionProvider, SessionResult } from './providerSession';
-import { COMPLETED, completeTicket, findTicket, FoundTicket, unfinishedDependencies } from './ticketChange';
+import { COMPLETED, completeTicket, findTicket, FoundTicket, takenIds, unfinishedDependencies } from './ticketChange';
 import { readStartRequests, removeStartRequest, StartRequest } from './startRequests';
 import { JobWorkspace, RunAs, runCommand } from './workspace';
 
@@ -498,7 +498,15 @@ export class TicketExecutor {
       return;
     }
     if (made.files.some(f => f.toLowerCase().startsWith('.github/')) && !project.allowWorkflowChanges) throw new Stop('blocked', 'The change edits files in .github, which this project does not allow agents to do.');
-    const added = workspace.diff(base, made.sha, project.ticketRoot).split('\n').filter(l => l.startsWith('+')).join('\n');
+    const tickets = workspace.newTickets(base, made.sha, project.ticketRoot), taken = takenIds(tickets, workspace.list(base, project.ticketRoot));
+    if (taken.length) {
+      job.feedback = 'New ticket files use IDs that other tickets already have: ' + taken.join(', ') + '. Choose free IDs.';
+      this.store.save(job);
+      return;
+    }
+    // Merging such a change could start the new tickets without anyone having asked for them.
+    if (tickets.length && project.autoStart) job.ownerReviewReason ||= 'The change adds new tickets.';
+    const added = [...workspace.diff(base, made.sha, project.ticketRoot).split('\n').filter(l => l.startsWith('+')), ...tickets.map(f => workspace.read(made.sha, f))].join('\n');
     if (secretLike(added)) throw new Stop('blocked', 'The change appears to contain a secret. Nothing was pushed.');
     job.headSha = made.sha;
     job.mergeSummary = summary;
