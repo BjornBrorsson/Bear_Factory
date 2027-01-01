@@ -271,7 +271,7 @@ inWorld('attempts are limited and a failed ticket waits for a new assignment', b
   assert.equal((await w.run()).state, 'failed'); // Auto belongs to the existing router unless claimed.
   w.config.claimUnroutedAuto = true;
   assert.equal((await w.run()).state, 'completed');
-  assert.equal(w.jobs().length, 2);
+  assert.equal(w.jobs().length, 1); // The same job continues.
 });
 inWorld('no included usage pauses the job and names an alternative', basic, async w => {
   w.capacity.Codex = 99;
@@ -546,6 +546,9 @@ inWorld('new tickets that a ticket asks for are kept; other board edits are not'
   const first = await w.run();
   assert.ok(w.calls()[1].prompt.includes('already have: DEM-2'), first.message);
   assert.equal(first.state, 'failed'); // The colliding file is still there, so the agent is asked again until its attempts are used.
+});
+inWorld('a new ticket reaches the default branch with the change', basic, async w => {
+  const draft = 'Tickets/Needs further specification/DEM-9_follow-up.md';
   w.action('assign', 'codex', PATH);
   w.plan({ write: { 'value.txt': '2\n', [draft]: '# DEM-9: Follow-up\n', [PATH]: 'forged', 'Tickets/Ready/note.txt': 'x' } }, APPROVE);
   const job = await w.run();
@@ -557,6 +560,22 @@ inWorld('new tickets that a ticket asks for are kept; other board edits are not'
 });
 test('a new ticket may not reuse an ID', () => {
   assert.deepEqual(takenIds(['T/a/FEAT-9_x.md', 'T/a/feat-2_y.md', 'T/a/FEAT-9_z.md', 'T/a/notes.md'], ['T/b/FEAT-2_old.md', 'T/b/README.md']), ['FEAT-2', 'FEAT-9']);
+});
+inWorld('a failed job that is assigned again continues from its work', basic, async w => {
+  const reject = { answer: { approved: false, findings: ['Say why it is two.'] } };
+  w.config.maxAttempts = 1;
+  const first = w.action('assign', 'codex', PATH);
+  w.plan(FIX, reject);
+  const failed = await w.run(2);
+  assert.deepEqual([failed.state, !!failed.headSha], ['failed', true], failed.message);
+  const second = w.action('assign', 'codex', PATH);
+  w.plan({ write: { 'why.txt': 'x\n' } }, APPROVE);
+  const job = await w.run();
+  assert.deepEqual([job.id, job.state, w.jobs().length], [first, 'completed', 1], job.message);
+  assert.ok(job.requestIds.includes(second));
+  const c = w.calls();
+  assert.ok(c[2].id === c[0].id && c[2].prompt.includes('Say why it is two.'));
+  assert.deepEqual([w.git('show', 'main:value.txt'), w.git('show', 'main:why.txt')], ['2', 'x']);
 });
 inWorld('a killed process continues in its session, but not for ever', basic, async w => {
   w.action('assign', 'codex', PATH);

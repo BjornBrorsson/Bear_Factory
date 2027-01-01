@@ -140,24 +140,39 @@ export class TicketJobStore {
     }
     return { jobs: jobs.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)), invalid };
   }
+  /** Takes the ticket's lock for a job. The lock is created exclusively. */
+  private claim(job: Pick<TicketJob, 'id' | 'repository' | 'ticketPath'>): boolean {
+    const lock = this.lockFile(job.repository, job.ticketPath);
+    if (fs.existsSync(lock)) {
+      const holder = fs.readFileSync(lock, 'utf8').trim();
+      let held: TicketJob | undefined;
+      try { held = UUID.test(holder) ? this.get(holder) : undefined; }
+      catch { return false; } // An unreadable record may still own the ticket.
+      if (held && !isTerminal(held)) return false;
+      // Otherwise the lock was left by a crash before the record was written, or after the job ended.
+      fs.unlinkSync(lock);
+    }
+    try { fs.writeFileSync(lock, job.id, { flag: 'wx', mode: 0o640 }); }
+    catch (error: any) { if (error.code === 'EEXIST') return false; throw error; }
+    return true;
+  }
+  /** Puts a failed job back to work with everything it has, for a new assignment. */
+  public reopen(job: TicketJob, requestIds: string[], requestedAgent: string): boolean {
+    if (job.state !== 'failed' || !this.claim(job)) return false;
+    Object.assign(job, { requestedAgent, attempts: 0, errors: 0, reviewFailures: 0, cutOffs: 0, requestIds: [...new Set([...job.requestIds, ...requestIds])] });
+    // The checks decide again whether an earlier review still covers the change.
+    if (job.next === 'publish') job.next = 'verify';
+    delete job.recommendedProvider;
+    delete job.notBefore;
+    this.transition(job, 'queued', 'Assigned again to ' + requestedAgent + '. Work continues from what the job already has.');
+    return true;
+  }
   /**
    * Claims the ticket and records the job. Returns undefined when another job
    * holds the ticket. The lock is created exclusively, so two claims cannot both win.
    */
   public create(input: Pick<TicketJob, 'id' | 'source' | 'project' | 'repository' | 'ticketId' | 'ticketPath' | 'title' | 'requestedAgent'>, requestIds: string[] = []): TicketJob | undefined {
-    if (this.get(input.id)) return undefined;
-    const lock = this.lockFile(input.repository, input.ticketPath);
-    if (fs.existsSync(lock)) {
-      const holder = fs.readFileSync(lock, 'utf8').trim();
-      let held: TicketJob | undefined;
-      try { held = UUID.test(holder) ? this.get(holder) : undefined; }
-      catch { return undefined; } // An unreadable record may still own the ticket.
-      if (held && !isTerminal(held)) return undefined;
-      // Otherwise the lock was left by a crash before the record was written, or after the job ended.
-      fs.unlinkSync(lock);
-    }
-    try { fs.writeFileSync(lock, input.id, { flag: 'wx', mode: 0o640 }); }
-    catch (error: any) { if (error.code === 'EEXIST') return undefined; throw error; }
+    if (this.get(input.id) || !this.claim(input)) return undefined;
     const now = new Date().toISOString();
     const slug = input.ticketId.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 50) || 'ticket';
     const job: TicketJob = {

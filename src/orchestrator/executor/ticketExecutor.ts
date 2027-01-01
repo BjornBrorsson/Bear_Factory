@@ -161,6 +161,8 @@ export class TicketExecutor {
       const project = this.project(a.repository)!;
       const open = jobs.find(j => !isTerminal(j) && key(j.repository, j.ticketPath) === ticketKey);
       if (open) { this.reassign(open, a, requestIds.get(ticketKey)!); continue; }
+      const last = jobs.filter(j => key(j.repository, j.ticketPath) === ticketKey).pop();
+      if (last && this.hasWork(last) && this.store.reopen(last, requestIds.get(ticketKey)!, a.value === 'orchestrator' ? 'auto' : a.value)) continue;
       const row = boards.find(b => b.repository?.toLowerCase() === a.repository.toLowerCase())?.tickets?.find(t => key(a.repository, t.ticketPath) === ticketKey);
       const base = path.posix.basename(a.ticketPath, '.md');
       this.store.create({
@@ -183,6 +185,12 @@ export class TicketExecutor {
         });
       }
     }
+  }
+  /** Whether a failed job still holds work that is worth continuing. */
+  private hasWork(job: TicketJob): boolean {
+    if (job.state !== 'failed' || job.sessions.length > MAX_SESSIONS / 2 || !fs.existsSync(path.join(this.config.workRoot, job.id, 'git'))) return false;
+    const last = [...job.sessions].reverse().find(s => s.role === 'implementation');
+    return !!job.headSha || !!job.workTree && !!last && last.state !== 'failed';
   }
   private takes(a: TicketActionView): boolean {
     if (a.blockedReason || a.value === OTHER_LANE || a.route?.agent === OTHER_LANE) return false;
