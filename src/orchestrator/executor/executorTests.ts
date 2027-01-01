@@ -516,6 +516,28 @@ inWorld('a session that is cut off continues without losing an attempt', basic, 
   assert.equal(c[1].id, c[0].id);
   assert.ok(branch && c[1].prompt.includes('existing branch ' + branch + '.'));
 });
+inWorld('work that a cloud session pushed after its job failed is taken over', basic, async w => {
+  w.connect('cloud', 'devin-cloud');
+  w.config.maxAttempts = 1;
+  w.action('assign', 'cloud', PATH);
+  w.plan({});
+  const failed = await w.run(2);
+  assert.equal(failed.state, 'failed', failed.message);
+  // The abandoned session finishes later.
+  const clone = fs.mkdtempSync(path.join(w.root, 'late-')), git = (...a: string[]) => cp.execFileSync('git', ['-c', 'user.name=c', '-c', 'user.email=c@localhost', ...a], { cwd: clone });
+  git('clone', '-q', '-b', failed.cloudBranch!, w.remote, '.');
+  fs.writeFileSync(path.join(clone, 'value.txt'), '2\n');
+  git('add', '-A'); git('commit', '-q', '-m', 'late'); git('push', '-q', 'origin', 'HEAD');
+  w.push({ 'other.txt': 'b\n' });
+  w.action('assign', 'cloud', PATH);
+  w.plan({ answer: { status: 'done', summary: 'Complete already.' } }, APPROVE);
+  const job = await w.run();
+  assert.notEqual(job.id, failed.id);
+  assert.equal(job.state, 'completed', job.message);
+  assert.ok(w.calls()[1].prompt.includes('unfinished, unreviewed work'));
+  assert.equal(w.git('show', job.branch + ':value.txt'), '2');
+  assert.equal(w.calls().length, 3);
+});
 inWorld('a killed process continues in its session, but not for ever', basic, async w => {
   w.action('assign', 'codex', PATH);
   w.plan({ killed: true, write: { 'value.txt': '2\n' } }, { killed: true }, { killed: true });

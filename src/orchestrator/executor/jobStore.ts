@@ -73,6 +73,8 @@ export interface TicketJob {
   /** Branch a cloud session pushes to, and the commit it was given to start from. */
   cloudBranch?: string;
   cloudFrom?: string;
+  /** Unreviewed commit that an earlier, failed job for this ticket left on its exchange branch. */
+  adopted?: string;
   createdAt: string;
   updatedAt: string;
   branch: string;

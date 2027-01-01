@@ -139,6 +139,13 @@ export class JobWorkspace {
     this.git(['fetch', '-q', '--no-tags', this.remote, '+refs/heads/' + branch + ':refs/factory/cloud'], { auth: true });
     return this.sha('refs/factory/cloud');
   }
+  /** The newest commit on a job's exchange branches that the default branch does not have yet. */
+  public latestCloudWork(branch: string, base: string): string | undefined {
+    if (!/^factory\/[a-z0-9-]+$/.test(branch)) throw new Error('Invalid branch');
+    const names = this.git(['ls-remote', this.remote, 'refs/heads/' + branch + '-cloud-*'], { auth: true }).split('\n').map(l => l.split('\t')[1]?.slice('refs/heads/'.length)).filter((n): n is string => !!n && /^factory\/[a-z0-9-]+$/.test(n));
+    const work = names.map(n => this.fetchCloud(n)).filter(tip => !this.contains(base, tip)).map(tip => ({ tip, at: Number(this.git(['log', '-1', '--format=%ct', tip])) }));
+    return work.sort((a, b) => b.at - a.at)[0]?.tip;
+  }
   public contains(sha: string, ancestor: string): boolean { return this.mergeBaseOf(sha, ancestor) === ancestor; }
   public mergeBaseOf(a: string, b: string): string { return this.git(['merge-base', a, b], { allowFailure: true }).trim().split('\n')[0]; }
   /** An empty directory for a session that does not work on local files. */

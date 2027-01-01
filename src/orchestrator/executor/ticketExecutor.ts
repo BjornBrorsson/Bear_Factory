@@ -332,7 +332,7 @@ export class TicketExecutor {
     this.providerQueue.set(provider.capacityName, previous.then(() => slot));
     await previous;
     const local = provider.kind !== 'devin-cloud';
-    if (local) await this.takeSlot();
+    if (local) await this.takeSlot(role === 'review');
     try {
       if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
       const usageBefore = this.capacity(provider);
@@ -370,9 +370,10 @@ export class TicketExecutor {
       return { result, record };
     } finally { if (local) this.freeSlot(); release(); }
   }
-  private async takeSlot(): Promise<void> {
+  /** Reviews go first, so that finished work reaches its pull request before new work starts. */
+  private async takeSlot(first: boolean): Promise<void> {
     if (this.localSessions < (this.config.maxLocalSessions ?? 2)) { this.localSessions++; return; }
-    await new Promise<void>(resolve => this.waiting.push(resolve)); // The slot is handed over, not freed.
+    await new Promise<void>(resolve => { if (first) this.waiting.unshift(resolve); else this.waiting.push(resolve); }); // The slot is handed over, not freed.
   }
   private freeSlot(): void {
     const next = this.waiting.shift();
@@ -421,9 +422,13 @@ export class TicketExecutor {
       const tree = workspace.materialize(job.headSha || base, 'work', owner);
       await this.commands(job, project, 'setup', tree, owner);
     }
+    if (cloud && !job.headSha) {
+      if (!job.cloudFrom) job.adopted = this.leftWork(job, workspace, base);
+      if (job.adopted && !resume) prompt.feedback = 'An earlier session left unfinished, unreviewed work on the branch. Check it against the ticket and complete it. If nothing is missing, push nothing and describe the whole change in your summary.' + (job.feedback ? '\n\n' + job.feedback : '');
+    }
     let text = implementationPrompt(prompt, !!resume);
     if (cloud) {
-      const from = job.headSha || job.cloudFrom && resume && job.cloudFrom || base;
+      const from = job.headSha || job.cloudFrom && resume && job.cloudFrom || job.adopted || base;
       // A resumed session keeps its branch until the executor has taken the work over into a commit.
       if (!resume || !job.cloudBranch || job.cloudFrom !== from) {
         job.cloudBranch = job.branch + '-cloud-' + (job.sessions.length + 1);
@@ -452,12 +457,22 @@ export class TicketExecutor {
     const current = cloud ? this.loadTicket(run, job.baseSha!) : { found, files };
     this.commit(run, current.found, current.files, summary, conflicts);
   }
+  /** A cloud session can outlive its job. What it pushed afterwards is the start of the next job for the ticket. */
+  private leftWork(job: TicketJob, workspace: JobWorkspace, base: string): string | undefined {
+    const same = (j: TicketJob) => j.repository.toLowerCase() === job.repository.toLowerCase() && path.posix.basename(j.ticketPath) === path.posix.basename(job.ticketPath);
+    for (const j of this.store.list().jobs.reverse()) {
+      if (j.id === job.id || j.state !== 'failed' || !j.cloudBranch || j.headSha || !same(j)) continue;
+      const tip = workspace.latestCloudWork(j.branch, base);
+      if (tip) return tip;
+    }
+    return undefined;
+  }
   /** Copies the pushed branch into the work tree. Everything after this is the same as for a local session. */
   private takeCloudWork(run: JobRun): boolean {
     const { job, workspace } = run, from = job.cloudFrom!, tip = workspace.fetchCloud(job.cloudBranch!);
     const again = (why: string) => { job.feedback = why; this.store.save(job); return false; };
-    // After a rejected review only the summary, and with it the work log, may need a correction.
-    const summaryOnly = tip === from && job.headSha === from && !job.mergeParent;
+    // After a rejected review only the summary, and with it the work log, may need a correction. Adopted work may be complete.
+    const summaryOnly = tip === from && [job.headSha, job.adopted].includes(from) && !job.mergeParent;
     if (tip === from && !summaryOnly) return again('Nothing was pushed to ' + job.cloudBranch + '. Commit your work and push it to that branch.');
     if (!workspace.contains(tip, from)) return again('The branch ' + job.cloudBranch + ' no longer contains commit ' + from + '. Put your work on top of that commit and push without force.');
     if (job.mergeParent && !workspace.contains(tip, job.mergeParent)) return again('The branch ' + job.cloudBranch + ' does not contain commit ' + job.mergeParent + '. Merge it and push again.');
