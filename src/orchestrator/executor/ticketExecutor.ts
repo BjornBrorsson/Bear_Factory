@@ -186,9 +186,12 @@ export class TicketExecutor {
       }
     }
   }
-  /** Whether a failed job still holds work that is worth continuing. */
+  /**
+   * Whether an ended job still holds work that is worth continuing. A job that the executor's own checks
+   * blocked after a session has no feedback left and stays closed, so what they refused is not picked up again.
+   */
   private hasWork(job: TicketJob): boolean {
-    if (job.state !== 'failed' || job.sessions.length > MAX_SESSIONS / 2 || !fs.existsSync(path.join(this.config.workRoot, job.id, 'git'))) return false;
+    if (job.state !== 'failed' && !(job.state === 'blocked' && job.feedback) || job.sessions.length > MAX_SESSIONS / 2 || !fs.existsSync(path.join(this.config.workRoot, job.id, 'git'))) return false;
     const last = [...job.sessions].reverse().find(s => s.role === 'implementation');
     return !!job.headSha || !!job.workTree && !!last && last.state !== 'failed';
   }
@@ -457,7 +460,10 @@ export class TicketExecutor {
     const answer = finalJson(result.text) || {};
     const summary = typeof answer.summary === 'string' && answer.summary.trim() ? answer.summary.trim().slice(0, 2000) : result.text.trim().slice(0, 500);
     if (answer.status === 'needs-owner') throw new Stop('needs-owner', (typeof answer.question === 'string' && answer.question.trim() || summary || 'The agent needs a decision.').slice(0, 1000));
-    if (answer.status === 'blocked') throw new Stop('blocked', summary || 'The agent could not do the work.');
+    if (answer.status === 'blocked') {
+      job.feedback = job.feedback || 'Complete the ticket.'; // Kept only when the agent itself stopped; hasWork relies on it.
+      throw new Stop('blocked', summary || 'The agent could not do the work.');
+    }
     delete job.feedback;
     record.lastMessage = summary;
     if (cloud && !this.takeCloudWork(run)) return;

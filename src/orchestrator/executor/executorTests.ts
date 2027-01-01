@@ -577,6 +577,23 @@ inWorld('a failed job that is assigned again continues from its work', basic, as
   assert.ok(c[2].id === c[0].id && c[2].prompt.includes('Say why it is two.'));
   assert.deepEqual([w.git('show', 'main:value.txt'), w.git('show', 'main:why.txt')], ['2', 'x']);
 });
+inWorld('a job that its agent blocked continues with its unsaved work, one that a check blocked does not', basic, async w => {
+  const first = w.action('assign', 'codex', PATH);
+  w.plan(FIX, { answer: { approved: false, findings: ['Say why it is two.'] } }, { write: { 'why.txt': 'x\n' }, answer: { status: 'blocked', summary: 'No way forward.' } });
+  const blocked = await w.run();
+  assert.deepEqual([blocked.state, blocked.message], ['blocked', 'No way forward.']);
+  w.action('assign', 'codex', PATH);
+  w.plan({ write: { '.github/workflows/x.yml': 'x\n' } });
+  const refused = await w.run();
+  assert.deepEqual([refused.id, refused.state, w.jobs().length], [first, 'blocked', 1], refused.message);
+  const c = w.calls();
+  assert.ok(c[3].id === c[0].id && c[3].prompt.includes('Say why it is two.') && c[3].prompt.includes('No way forward.'));
+  assert.equal(fs.readFileSync(path.join(w.config.workRoot, first, 'work', 'why.txt'), 'utf8'), 'x\n');
+  w.action('assign', 'codex', PATH);
+  w.plan(FIX, APPROVE);
+  await w.run();
+  assert.equal(w.jobs().length, 2);
+});
 inWorld('a killed process continues in its session, but not for ever', basic, async w => {
   w.action('assign', 'codex', PATH);
   w.plan({ killed: true, write: { 'value.txt': '2\n' } }, { killed: true }, { killed: true });
