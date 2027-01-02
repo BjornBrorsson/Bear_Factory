@@ -98,6 +98,7 @@ class World {
   public denied: string[] = [];
   /** When set, GitHub's request limit is used up until then. */
   public limitedUntil?: number;
+  public freeBytes = 2 ** 40;
   public checks: any[] = [];
   public mergeableState = 'clean';
   public repository: any = { id: 42, full_name: 'example/demo', private: true, default_branch: 'main' };
@@ -164,6 +165,7 @@ class World {
   public executor(): TicketExecutor {
     return new TicketExecutor(this.config, {
       remote: () => this.remote,
+      freeBytes: () => this.freeBytes,
       log: text => this.logs.push(text),
       request: async (_repository, token, method, suffix, body: any) => {
         assert.equal(token, 'synthetic-token');
@@ -312,6 +314,17 @@ inWorld('a usage limit during a session pauses and later resumes that session', 
   job = await w.run();
   assert.equal(job.state, 'completed', job.message);
   assert.equal(w.calls()[1].id, w.calls()[0].id);
+});
+inWorld('no local session starts on a full disk', basic, async w => {
+  w.action('assign', 'codex', PATH);
+  w.freeBytes = 100 * 2 ** 20;
+  let job = await w.run();
+  assert.deepEqual([job.state, job.attempts, job.sessions.length], ['paused', 0, 0], job.message);
+  assert.match(job.message, /disk is almost full/);
+  w.freeBytes = 2 ** 40;
+  w.plan(FIX, APPROVE);
+  job = await w.run();
+  assert.equal(job.state, 'completed', job.message);
 });
 inWorld('another agent takes over the work that no commit has yet', basic, async w => {
   w.config.claimUnroutedAuto = true;
@@ -664,8 +677,10 @@ inWorld('a used-up GitHub request limit is waited out and never counts as an err
   job = await w.run();
   assert.deepEqual([job.state, job.errors || 0, job.notBefore], ['needs-owner', 0, new Date(until + 10000).toISOString()]);
   w.limitedUntil = undefined;
+  assert.ok(fs.existsSync(path.join(w.config.workRoot, job.id)));
   w.pulls[0].merged = true;
   assert.equal((await w.run()).state, 'completed');
+  assert.ok(!fs.existsSync(path.join(w.config.workRoot, job.id))); // Merged by the owner: the workspace is not needed any more.
 });
 inWorld('a killed process continues in its session, but not for ever', basic, async w => {
   w.action('assign', 'codex', PATH);

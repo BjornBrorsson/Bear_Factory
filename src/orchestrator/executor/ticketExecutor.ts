@@ -16,6 +16,7 @@ import { readStartRequests, removeStartRequest, StartRequest } from './startRequ
 import { JobWorkspace, RunAs, runCommand } from './workspace';
 
 export interface ExecutorDependencies {
+  freeBytes?: () => number;
   request?: GitHubRequest;
   /** Git remote for a repository. Replaced in tests. */
   remote?: (repository: string) => string;
@@ -23,6 +24,8 @@ export interface ExecutorDependencies {
 }
 const HEARTBEAT_MS = 30000;
 const MAX_SESSIONS = 20;
+/** A full disk would also stop the job records, so local sessions stop starting before that. */
+const MIN_FREE_BYTES = 700 * 2 ** 20;
 const MAX_REVIEW_DIFF = 300000;
 const WAIT_MINUTES = 10;
 /** Dashboard agents served by the older one-file lane; taking them here would run a ticket twice. */
@@ -75,7 +78,7 @@ export class TicketExecutor {
     fs.writeSync(this.lock, process.pid + ' ' + (processStart(process.pid) || ''));
     for (const job of this.store.list().jobs) {
       // Work from failed and blocked jobs stays available for inspection for two weeks.
-      if (isTerminal(job) && Date.now() - Date.parse(job.updatedAt) > 14 * 24 * 3600000) fs.rmSync(path.join(this.config.workRoot, job.id), { recursive: true, force: true });
+      if (job.state === 'completed' || isTerminal(job) && Date.now() - Date.parse(job.updatedAt) > 14 * 24 * 3600000) fs.rmSync(path.join(this.config.workRoot, job.id), { recursive: true, force: true });
       let changed = false;
       for (const session of job.sessions.filter(s => s.state === 'running')) {
         if (session.pid && session.processStart && processStart(session.pid) === session.processStart) killGroup(session.pid);
@@ -241,8 +244,8 @@ export class TicketExecutor {
         this.dependencies.remote?.(project.repository) || 'https://github.com/' + project.repository + '.git', token,
         this.config.commitAuthor || { name: 'Factory executor', email: 'factory-executor@localhost' });
       const run = new JobRun(job, project, workspace, query);
-      if (job.state === 'needs-owner') { await this.followPullRequest(run); this.tidy(run); return; }
-      while (!isTerminal(job) && job.next !== 'ci') {
+      const waiting = job.state === 'needs-owner';
+      while (!waiting && !isTerminal(job) && job.next !== 'ci') {
         if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
         if (job.next === 'implement') await this.implement(run);
         else if (job.next === 'verify') await this.verify(run);
@@ -361,6 +364,7 @@ export class TicketExecutor {
     if (local) await this.takeSlot(role === 'review');
     try {
       if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
+      if (local && this.freeBytes() < MIN_FREE_BYTES) throw new Stop('paused', 'The disk is almost full, so no new session starts. Less than ' + MIN_FREE_BYTES / 2 ** 20 + ' MB is free.', WAIT_MINUTES);
       const usageBefore = this.capacity(provider);
       if (!usageBefore.allowed) throw new Stop('paused', provider.id + ' is paused: ' + usageBefore.reason, WAIT_MINUTES);
       const now = new Date().toISOString();
@@ -395,6 +399,11 @@ export class TicketExecutor {
       if (again) throw new Stop('interrupted', 'The session was cut off: ' + result.error + ' It will be tried again.', job.cutOffs * 2);
       return { result, record };
     } finally { if (local) this.freeSlot(); release(); }
+  }
+  private freeBytes(): number {
+    if (this.dependencies.freeBytes) return this.dependencies.freeBytes();
+    const s = fs.statfsSync(this.config.workRoot);
+    return s.bavail * s.bsize;
   }
   /** Reviews go first, so that finished work reaches its pull request before new work starts. */
   private async takeSlot(first: boolean): Promise<void> {
