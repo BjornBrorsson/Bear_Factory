@@ -165,7 +165,10 @@ export class TicketExecutor {
       const open = jobs.find(j => !isTerminal(j) && key(j.repository, j.ticketPath) === ticketKey);
       if (open) { this.reassign(open, a, requestIds.get(ticketKey)!); continue; }
       const last = jobs.filter(j => key(j.repository, j.ticketPath) === ticketKey).pop();
-      if (last && this.hasWork(last) && this.store.reopen(last, requestIds.get(ticketKey)!, a.value === 'orchestrator' ? 'auto' : a.value)) continue;
+      if (last && this.hasWork(last)) {
+        const notes = (comments.get(ticketKey) || []).filter(c => c.requestedAt > last.updatedAt && !last.requestIds.includes(c.id));
+        if (this.store.reopen(last, [...requestIds.get(ticketKey)!, ...notes.map(c => c.id)], a.value === 'orchestrator' ? 'auto' : a.value, notes.map(c => c.value))) continue;
+      }
       const row = boards.find(b => b.repository?.toLowerCase() === a.repository.toLowerCase())?.tickets?.find(t => key(a.repository, t.ticketPath) === ticketKey);
       const base = path.posix.basename(a.ticketPath, '.md');
       this.store.create({

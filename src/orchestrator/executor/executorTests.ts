@@ -627,12 +627,14 @@ inWorld('a job that its agent blocked continues with its unsaved work, one that 
   w.plan(FIX, { answer: { approved: false, findings: ['Say why it is two.'] } }, { write: { 'why.txt': 'x\n' }, answer: { status: 'blocked', summary: 'No way forward.' } });
   const blocked = await w.run();
   assert.deepEqual([blocked.state, blocked.message], ['blocked', 'No way forward.']);
+  await new Promise(r => setTimeout(r, 5));
+  w.action('comment', 'Use the second door.', PATH);
   w.action('assign', 'codex', PATH);
   w.plan({ write: { '.github/workflows/x.yml': 'x\n' } });
   const refused = await w.run();
   assert.deepEqual([refused.id, refused.state, w.jobs().length], [first, 'blocked', 1], refused.message);
   const c = w.calls();
-  assert.ok(c[3].id === c[0].id && c[3].prompt.includes('Say why it is two.') && c[3].prompt.includes('No way forward.'));
+  assert.ok(c[3].id === c[0].id && c[3].prompt.includes('Say why it is two.') && c[3].prompt.includes('No way forward.') && c[3].prompt.includes('The owner wrote since then:\nUse the second door.'));
   assert.equal(fs.readFileSync(path.join(w.config.workRoot, first, 'work', 'why.txt'), 'utf8'), 'x\n');
   w.action('assign', 'codex', PATH);
   w.plan(FIX, APPROVE);
