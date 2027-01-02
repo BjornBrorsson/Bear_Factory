@@ -313,6 +313,24 @@ inWorld('a usage limit during a session pauses and later resumes that session', 
   assert.equal(job.state, 'completed', job.message);
   assert.equal(w.calls()[1].id, w.calls()[0].id);
 });
+inWorld('another agent takes over the work that no commit has yet', basic, async w => {
+  w.config.claimUnroutedAuto = true;
+  w.connect('cloud', 'devin-cloud');
+  w.config.projects[0].providers = ['codex', 'cloud', 'claude-code'];
+  w.action('assign', 'auto', PATH);
+  w.plan({ limit: true, write: { 'value.txt': '2\n', 'half.txt': 'x\n' } });
+  const first = await w.run();
+  assert.deepEqual([first.state, first.provider, first.unsaved], ['paused', 'codex', true], first.message);
+  w.capacity.Codex = 99;
+  w.writeCapacity();
+  w.plan({}, APPROVE);
+  const job = await w.run();
+  assert.equal(job.state, 'completed', job.message);
+  const c = w.calls();
+  assert.equal(job.sessions[1].provider, 'claude-code'); // Not the cloud agent, which cannot see these files.
+  assert.ok(c[1].files.includes('half.txt') && c[1].prompt.includes('Another agent left unfinished'));
+  assert.deepEqual([w.git('show', 'main:value.txt'), w.git('show', 'main:half.txt')], ['2', 'x']);
+});
 inWorld('an owner question waits and the answer continues the work', basic, async w => {
   w.action('assign', 'codex', PATH);
   w.plan({ answer: { status: 'needs-owner', question: 'Two or three?' } });

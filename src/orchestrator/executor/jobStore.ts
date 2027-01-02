@@ -69,6 +69,8 @@ export interface TicketJob {
   cutOffs?: number;
   /** Provider whose account owns the current work tree. */
   workTree?: string;
+  /** The work tree may hold work of a session that no commit has yet. */
+  unsaved?: boolean;
   mergeSummary?: string;
   /** Branch a cloud session pushes to, and the commit it was given to start from. */
   cloudBranch?: string;

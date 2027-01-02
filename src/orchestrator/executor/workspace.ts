@@ -74,7 +74,8 @@ export class JobWorkspace {
     this.handOver(tree, owner);
     return tree;
   }
-  private handOver(tree: string, owner: RunAs): void {
+  /** Gives an account the files that another one worked on. */
+  public handOver(tree: string, owner: RunAs): void {
     if (owner.uid === undefined) return;
     const r = cp.spawnSync('chown', ['-R', '-h', owner.uid + ':' + (owner.gid ?? owner.uid), tree], { encoding: 'utf8' });
     if (r.status !== 0) throw new Error('Workspace ownership could not be set');
