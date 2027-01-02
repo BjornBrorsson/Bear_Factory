@@ -7,7 +7,7 @@ import type {DirectTicketResult} from './directTicketActions';
 export const assignableAgents=['auto','devin-cli','devin-cloud','claude-code','antigravity','codex','orchestrator'] as const;
 export type TicketActionKind='comment'|'assign';
 export interface AutoRoute {id:string;state:"selected"|"needs-decision";agent:string|null;reason:string;resolvedAt:string;}
-export interface TicketAction {id:string;project:string;repository:string;ticketPath:string;blobSha:string;kind:TicketActionKind;value:string;requestedAt:string;}
+export interface TicketAction {id:string;project:string;repository:string;ticketPath:string;blobSha:string;kind:TicketActionKind;value:string;requestedAt:string;/** The ticket executor takes this request itself; nothing is published to the ticket first. */executor?:true;}
 type ActionPublication={state:string;url?:string;message?:string;commitSha?:string;repository?:string;committedAt?:string};
 export interface TicketActionView extends TicketAction {route?:AutoRoute;publication?:ActionPublication;directReceipt?:DirectTicketResult;reconciliation?:TicketReconciliation;publicationLane?:'direct'|'pull-request'|'reconciliation';state:string;predecessorId?:string;waitingReason?:string;blockedReason?:string;}
 const uuid=(v:unknown):v is string=>typeof v==='string'&&/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(v);
@@ -16,7 +16,7 @@ export class TicketActionStore {
  private readonly directPublisher?:TicketPublishQueue;
  private readonly direct?:DirectTicketLaneConfig;
  private lastRequestedAt=0;
- constructor(private readonly root:string,private readonly publisher?:TicketPublishQueue,direct?:DirectTicketLaneConfig){if(direct){this.direct=validateDirectTicketLane(direct);this.directPublisher=new TicketPublishQueue(this.direct.queue,this.direct.results);}}
+ constructor(private readonly root:string,private readonly publisher?:TicketPublishQueue,direct?:DirectTicketLaneConfig,/** Agents the ticket executor runs for a repository; empty when it does not serve it. */private readonly executorAgents:(repository:string)=>string[]=()=>[]){if(direct){this.direct=validateDirectTicketLane(direct);this.directPublisher=new TicketPublishQueue(this.direct.queue,this.direct.results);}}
  private lane(a:TicketAction){return this.publisher?.status(a.id)?this.publisher:directLaneMatches(this.direct,a)?this.directPublisher:this.publisher;}
  private enqueue(lane:TicketPublishQueue,action:TicketAction,title:string){const job=lane.enqueueMutation(action,title);if(job.id!==action.id||job.project!==action.project||job.repository!==action.repository||job.requestedAt!==action.requestedAt||job.markdown!==''||job.mutation?.kind!==action.kind||job.mutation.ticketPath!==action.ticketPath||job.mutation.blobSha!==action.blobSha||job.mutation.value!==action.value)throw new Error('Queue entry differs from requested ticket action');}
  public predecessor(action:TicketAction,currentBlob:string){const candidates=this.list().filter(a=>earlierComment(a,action)).filter(a=>{const r=directLaneReceipt(this.direct,a);return r?.state==='committed'&&r.beforeBlobSha===action.blobSha&&r.afterBlobSha===currentBlob});return candidates.length===1?candidates[0]:undefined;}
@@ -46,7 +46,7 @@ export class TicketActionStore {
    const direct=directLaneReceipt(this.direct,a),prior=this.publisher?.status(a.id),directQueued=!prior&&directLaneMatches(this.direct,a)&&this.directPublisher?.status(a.id);
    const reconciliation=directLaneReconciliation(this.direct,a);
    const publication=reconciliation?{state:'reconciled',message:reconciliation.message,commitSha:reconciliation.commitSha,repository:a.repository,committedAt:reconciliation.checkedAt}:direct?{state:direct.state,message:direct.message,commitSha:direct.commitSha,repository:a.repository,committedAt:direct.checkedAt}:prior||(directQueued?{state:'direct-queued'}:undefined);
-   return {...a,route,publication,directReceipt:direct,reconciliation,publicationLane:reconciliation?'reconciliation':direct||directQueued?'direct':prior?'pull-request':undefined,state:reconciliation?'reconciled':direct?direct.state:route?route.state==='selected'?(publication?.state||'routed'):route.state:a.kind==='assign'&&a.value==='auto'?'awaiting-orchestration':publication?.state||'pending'};
+   return {...a,route,publication,directReceipt:direct,reconciliation,publicationLane:reconciliation?'reconciliation':direct||directQueued?'direct':prior?'pull-request':undefined,state:reconciliation?'reconciled':direct?direct.state:route?route.state==='selected'?(publication?.state||'routed'):route.state:a.executor?'with-dispatcher':a.kind==='assign'&&a.value==='auto'?'awaiting-orchestration':publication?.state||'pending'};
   }catch{
    // Do not turn another action's corrupt receipt into global unavailability or imply successful publication.
    return {...a,route,state:'blocked',blockedReason:'Protected action or route receipt could not be verified. Inspect the exact action before retrying.'};
@@ -72,19 +72,21 @@ export class TicketActionStore {
  }
  public forTicket(repository:string,ticketPath:string){return this.all().filter(a=>a.repository===repository&&(a.ticketPath===ticketPath||a.reconciliation?.targetPath===ticketPath))}
  public request(kind:TicketActionKind,project:string,title:string,detail:TicketDetail,input:any,internalRequestTime?:number):TicketAction {
-   if(!uuid(input?.requestId)||typeof input.value!=='string')throw new Error('Invalid action');const value=input.value.trim();
+   if(!uuid(input?.requestId)||typeof input.value!=='string')throw new Error('Invalid action');const agents=kind==='assign'?this.executorAgents(detail.repository):[],executor=agents.length>0;
+   // The older Auto router looks for 'auto'; here the executor chooses.
+   const value=executor&&input.value.trim()==='auto'?'orchestrator':input.value.trim();
    if(kind==='comment'&&(!value||value.length>4000))throw new Error('Invalid comment');
-   if(kind==='assign'&&!(assignableAgents as readonly string[]).includes(value))throw new Error('Unregistered agent');
-   if((kind==='comment'||value!=='auto')&&!this.publisher&&!directLaneMatches(this.direct,{project,repository:detail.repository}))throw new Error('Publisher not available');
+   if(kind==='assign'&&!(executor?['orchestrator',...agents]:assignableAgents as readonly string[]).includes(value))throw new Error('Unregistered agent');
+   if(!executor&&(kind==='comment'||value!=='auto')&&!this.publisher&&!directLaneMatches(this.direct,{project,repository:detail.repository}))throw new Error('Publisher not available');
    const now=Date.now(),requestTime=internalRequestTime===undefined?Math.max(now,this.lastRequestedAt+1):internalRequestTime;
    if(!Number.isSafeInteger(requestTime)||Math.abs(requestTime-now)>120000)throw new Error('Invalid internal request ordering');
    this.lastRequestedAt=Math.max(this.lastRequestedAt,requestTime);
-   const id=input.requestId.toLowerCase();const record:TicketAction={id,project,repository:detail.repository,ticketPath:detail.ticketPath,blobSha:detail.blobSha,kind,value,requestedAt:new Date(requestTime).toISOString()};
+   const id=input.requestId.toLowerCase();const record:TicketAction={id,project,repository:detail.repository,ticketPath:detail.ticketPath,blobSha:detail.blobSha,kind,value,requestedAt:new Date(requestTime).toISOString(),...(executor?{executor:true as const}:{})};
    fs.mkdirSync(this.root,{recursive:true,mode:0o700});const filename=this.file(id);
    let saved=record;
    if(fs.existsSync(filename)){saved=JSON.parse(fs.readFileSync(filename,'utf8'));if(saved.repository!==record.repository||saved.project!==record.project||saved.ticketPath!==record.ticketPath||saved.kind!==record.kind||saved.value!==record.value||saved.blobSha!==record.blobSha)throw new Error('Request ID reused');}
    else fs.writeFileSync(filename,JSON.stringify(record),{flag:'wx',mode:0o600});
-   if(kind==='comment'||value!=='auto')this.enqueue(this.lane(saved)!,saved,title);
+   if(!saved.executor&&(kind==='comment'||value!=='auto'))this.enqueue(this.lane(saved)!,saved,title);
    return saved;
  }
 }

@@ -3,9 +3,13 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { randomUUID } from 'crypto';
 import { digest, gitBlob, immutableWrite, parseJson, validateCommand, verifyEnvelope, verifyResult, VerifiedCommand } from './controlBridge';
-import { applyCommand, ApplyConfig } from './controlBridgeApply';
+import { applyCommand, applyConfig, ApplyConfig } from './controlBridgeApply';
 import { BridgeGitHub, fetchOnce, FetchConfig, verifyIssue, checkRepository } from './controlBridgeFetch';
 import { ticketDetailKey, writeTicketDetail } from '../dashboard/ticketDetails';
+import { publishExecutorAgents, waitReason } from '../dashboard/ticketExecutions';
+import { TicketActionStore } from '../dashboard/ticketActions';
+import { TicketJobStore } from '../executor/jobStore';
+import { processStart } from '../executor/providerSession';
 
 async function main(){
  const parent=fs.realpathSync(process.cwd()),root=fs.mkdtempSync(path.join(parent,'bridge-tests-'));
@@ -85,12 +89,98 @@ async function main(){
   snapshot([b],new Date(now-2*3600000).toISOString());
   assert.equal(applyCommand(make(command('assign',target)),acl,now).code,'stale-ticket');
   snapshot([b]);
+  // With an executor, a start goes straight to it: one durable request, nothing in the publication queue.
+  const jobs=dir('jobs'),store=new TicketJobStore(jobs);store.initialize();
+  const agents=['codex','claude-code','devin-cli-pro','devin-cli-max','antigravity','devin-cloud-pro','devin-cloud-max'];
+  publishExecutorAgents(jobs,[{repository:project,agents}]);
+  const live:ApplyConfig={...acl,inboxRoot:dir('live-inbox'),publishQueue:dir('live-publication'),publishResults:dir('live-published'),executorJobs:jobs};
+  assert.equal(applyConfig(live).executorJobs,jobs);assert.throws(()=>applyConfig({...live,executorJobs:live.inboxRoot}));assert.throws(()=>applyConfig({...live,executorJobs:'jobs'}));
+  const run=(action:string,extra:object,cfg=live)=>{const e=make(command(action,extra));return {e,r:verifyResult(applyCommand(e,cfg,now),e)}};
+  assert.deepEqual(run('find-ticket',{repository:project,ticketId:'T1'}).r.agents,agents);
+  for(const agent of ['auto',...agents]){
+   const {e,r}=run('start',{repository:project,ticketId:'T1',agent});
+   assert.equal(r.state,'with-dispatcher');assert.equal(r.code,'start-request');assert.equal(r.agent,agent);
+   const saved=new TicketActionStore(live.inboxRoot).list().find(a=>a.id===e.command.id)!;
+   assert.equal(saved.executor,true);assert.equal(saved.value,agent==='auto'?'orchestrator':agent);
+   assert.equal(run('action-status',{actionId:e.command.id}).r.agent,agent);
+   assert.equal(run('assign',{...target,value:agent}).r.state,'with-dispatcher');
+  }
+  assert.equal(fs.readdirSync(live.publishQueue).length,0);
+  const requests=()=>fs.readdirSync(live.inboxRoot).length,before=requests();
+  const refused=run('start',{repository:project,ticketId:'T1',agent:'devin-cli'}).r;
+  assert.equal(refused.code,'agent-unavailable');assert.deepEqual(refused.agents,agents);
+  assert.equal(run('assign',{...target,value:'other-agent'}).r.code,'agent-unavailable');
+  assert.equal(run('start',{repository:project,ticketId:'T1',agent:'codex'},acl).r.code,'agent-unavailable');
+  assert.equal(run('start',{repository:project,ticketId:'T2',agent:'codex'}).r.code,'not-found');
+  assert.equal(run('start',{repository:'example/public',ticketId:'T1',agent:'codex'}).r.code,'scope-denied');
+  for(const agent of ['','Codex','codex; id','../codex',7])assert.throws(()=>make(command('start',{repository:project,ticketId:'T1',agent})));
+  assert.throws(()=>make(command('start',{repository:project,ticketId:'T1',agent:'codex',prompt:'extra'})));
+  snapshot([completed]);assert.equal(run('start',{repository:project,ticketId:'T1',agent:'codex'}).r.code,'completed-ticket');
+  snapshot([b],new Date(now-2*3600000).toISOString());assert.equal(run('start',{repository:project,ticketId:'T1',agent:'codex'}).r.code,'stale-ticket');
+  snapshot([b]);assert.equal(requests(),before);
+  // The executor also wins for a project in the direct lane.
+  const lane={queue:dir('lane-queue'),results:dir('lane-results'),projects:[{name:'Example',repository:project}]};
+  assert.equal(run('start',{repository:project,ticketId:'T1',agent:'codex'},{...live,directLane:lane}).r.state,'with-dispatcher');
+  assert.equal(fs.readdirSync(lane.queue).length+fs.readdirSync(live.publishQueue).length,0);
+  // A comment still goes through publication.
+  assert.equal(run('comment',{...target,value:'Another note'}).r.state,'queued');assert.equal(fs.readdirSync(live.publishQueue).length,1);
+  // Progress: fixed fields from the executor's own record, and none of the text an agent wrote.
+  const started=run('start',{repository:project,ticketId:'T1',agent:'codex'}).e.command.id;
+  assert.equal(run('action-status',{actionId:started}).r.job,undefined);
+  const job=store.create({id:randomUUID(),source:'assignment',project:'Example',repository:project,ticketId:'T1',ticketPath,title:'Private title',requestedAgent:'codex'} as any,[started])!;
+  const at=new Date(now).toISOString();
+  job.provider='codex';job.question='Private question?';job.prUrl='https://github.com/'+project+'/pull/7';
+  job.sessions.push({role:'implementation',provider:'codex',model:'m',sessionId:'0199-abc',state:'running',startedAt:at,lastSeenAt:at,lastMessage:'Private message'});
+  store.transition(job,'implementing','Private progress');
+  const progress=run('action-status',{actionId:started}),view=progress.r.job!;
+  assert.deepEqual({...view,updatedAt:''},{state:'implementing',waitReason:null,retryAt:null,recommendedAgent:null,active:true,updatedAt:'',provider:'codex',hasQuestion:true,testsPassed:null,reviewApproved:null,prUrl:job.prUrl,sessions:[{role:'implementation',provider:'codex',sessionId:'0199-abc',state:'running',active:true}]});
+  assert.ok(!JSON.stringify(progress.r).includes('Private'));
+  assert.throws(()=>verifyResult({...progress.r,job:{...view,message:'text'}},progress.e));
+  const {waitReason:w,retryAt:ra,recommendedAgent:rec,...older}=view;assert.doesNotThrow(()=>verifyResult({...progress.r,job:older},progress.e));
+  assert.throws(()=>verifyResult({...progress.r,job:{...view,prUrl:'https://example.com/pull/7'}},progress.e));
+  // A paused job says why and when it is tried again, in fixed words.
+  job.notBefore=new Date(now+600000).toISOString();job.recommendedProvider='codex';
+  store.transition(job,'paused','devin-cloud-pro is paused: The provider is reported as unavailable. codex has included usage left; assign the ticket to it to continue.');
+  const paused=run('action-status',{actionId:started});
+  assert.deepEqual([paused.r.job!.waitReason,paused.r.job!.retryAt,paused.r.job!.recommendedAgent],['usage-reading-unavailable',job.notBefore,'codex']);
+  assert.throws(()=>verifyResult({...paused.r,job:{...paused.r.job!,waitReason:'free text'}},paused.e));
+  for(const [message,reason] of [['codex is paused: 95% of the included usage is spent; the limit for new work is 90%.','usage-limit'],['codex reached its included usage limit during the session.','usage-limit'],['No approved agent has confirmed included usage. codex: The capacity reading is too old.','no-agent-with-usage'],['The change is ready for review, but no approved agent has confirmed included usage.','no-agent-with-usage'],['x is not connected to the executor for this project. No other approved agent has included usage left.','agent-not-connected'],['Waiting for T0.','waiting-for-other-work'],['fetch failed It will be tried again.','temporary-error'],['Private wording','other']])assert.equal(waitReason({state:'paused',message}),reason,message);
+  assert.equal(waitReason({state:'interrupted',message:'The executor restarted during this step. It will continue from the last saved step.'}),'executor-restarted');
+  assert.equal(waitReason({state:'interrupted',message:'The session failed: Private'}),'session-failed');
+  assert.equal(paused.r.dispatcherRunning,false);
+  fs.writeFileSync(path.join(jobs,'executor.lock'),process.pid+' '+processStart(process.pid));
+  // The overview: every job in one answer, without text.
+  const overview=run('jobs',{});
+  assert.equal(overview.r.dispatcherRunning,process.platform==='linux');
+  assert.deepEqual(overview.r.jobs!.map(j=>[j.repository,j.ticketId,j.agent,j.job.state,j.job.waitReason,j.job.sessions.length]),[[project,'T1','codex','paused','usage-reading-unavailable',1]]);
+  assert.ok(!JSON.stringify(overview.r).includes('Private'));
+  assert.throws(()=>verifyResult({...overview.r,jobs:[{...overview.r.jobs![0],title:'x'}]},overview.e));
+  assert.equal(run('jobs',{},acl).r.code,'executor-unavailable');assert.throws(()=>make(command('jobs',{repository:project})));
+  const crowd=dir('crowd'),many2=new TicketJobStore(crowd);many2.initialize();
+  for(let i=0;i<30;i++){const j=many2.create({id:randomUUID(),source:'assignment',project:'Example',repository:i===29?'example/unlisted':project,ticketId:'T'+i,ticketPath:'Tickets/Backlog/T'+i+'.md',title:'Private',requestedAgent:'devin-cloud-max'} as any,[])!;j.sessions.push({...job.sessions[0],provider:'devin-cloud-max',sessionId:'s'.repeat(60)});j.prUrl='https://github.com/'+project+'/pull/'+(1000+i);many2.transition(j,i===0?'completed':'paused','x')}
+  const full=run('jobs',{},{...live,executorJobs:crowd}).r;
+  assert.deepEqual([full.jobs!.length,full.moreJobs,full.jobs!.some(j=>j.repository!==project||j.ticketId==='T0')],[25,4,false]);
+  assert.ok(Buffer.byteLength(JSON.stringify(full))<16384,'size '+JSON.stringify(full).length);
+  // Two tickets with one ID: the file name says which one.
+  const twinPath='Tickets/Backlog/T1_Other.md',twinKey=ticketDetailKey(project,revision,twinPath);
+  snapshot([{...b,tickets:[t,{...t,ticketPath:'Backlog/T1_Other.md',detailKey:twinKey}]}]);
+  writeTicketDetail(acl.snapshotFile,{key:twinKey,repository:project,revision,ticketPath:twinPath,blobSha,markdown:'Other content'});
+  const twin=run('start',{repository:project,ticketId:'T1_Other',agent:'codex'});
+  assert.equal(twin.r.state,'with-dispatcher');assert.equal(new TicketActionStore(live.inboxRoot).list().find(a=>a.id===twin.e.command.id)!.ticketPath,twinPath);
+  snapshot([b]);
+  for(let i=0;i<6;i++)job.sessions.push({...job.sessions[0],role:'review',provider:'devin-cloud-max',sessionId:'s'.repeat(60),state:'completed'});
+  job.prUrl='https://github.com/example/other/pull/7';store.save(job);
+  const many=run('action-status',{actionId:started}).r;
+  assert.equal(many.job!.sessions.length,4);assert.equal(many.job!.prUrl,null);assert.ok(JSON.stringify(many).length<2048);
   assert.equal(applyCommand(envelope,acl,now+2*3600000).state,'expired');
-  const responses=new Map<string,Buffer>();let puts=0;let listed:any[]=[first];
+  const responses=new Map<string,Buffer>();let puts=0,reads=0;const rootTree='1'.repeat(64),responseTree='2'.repeat(64);let hidden=false;let listed:any[]=[first];
   const api:BridgeGitHub={
    async get(route){
+    reads++;
     if(route==='/repos/'+repo)return {status:200,value:repoData};
-    if(route.includes('/branches/'))return {status:200,value:{commit:{sha:revision+revision.slice(0,24)}}};
+    if(route.includes('/branches/'))return {status:200,value:{commit:{sha:revision+revision.slice(0,24),commit:{tree:{sha:rootTree}}}}};
+    if(route.endsWith('/git/trees/'+rootTree))return {status:200,value:{sha:rootTree,truncated:false,tree:responses.size&&!hidden?[{path:'README.md',type:'blob',sha:'3'.repeat(64)},{path:'responses',type:'tree',sha:responseTree}]:[]}};
+    if(route.endsWith('/git/trees/'+responseTree))return {status:200,value:{sha:responseTree,truncated:false,tree:[...responses].map(([p,raw])=>({path:p.split('/')[1],type:'blob',sha:gitBlob(raw,64)}))}};
     if(route.includes('/issues?'))return {status:200,value:listed};
     if(route.endsWith('/issues/1'))return {status:200,value:first};
     if(route.includes('/contents/responses/')){
@@ -99,7 +189,7 @@ async function main(){
     }
     throw Error('unexpected-route');
    },
-   async put(route,body:any){assert.equal(route,'/repos/'+repo+'/contents/responses/'+status.id+'.json');assert.equal(body.branch,'main');assert.equal(body.sha,undefined);puts++;responses.set('responses/'+status.id+'.json',Buffer.from(body.content,'base64'));return {status:201,value:{}}},
+   async put(route,body:any){assert.equal(route,'/repos/'+repo+'/contents/responses/'+status.id+'.json');assert.equal(body.branch,'main');assert.equal(body.sha,undefined);puts++;if(responses.has('responses/'+status.id+'.json'))return {status:422,value:null};responses.set('responses/'+status.id+'.json',Buffer.from(body.content,'base64'));return {status:201,value:{}}},
    async issueEditProof(){return proof(first)}
   };
   assert.deepEqual(await fetchOnce(config,api,now),{accepted:1,rejected:0,published:0,conflicts:0});
@@ -110,9 +200,13 @@ async function main(){
   assert.equal(immutableWrite(resultDir,status.id+'.json',response),true);
   assert.equal(immutableWrite(resultDir,status.id+'.json',{...response,ready:999}),false);
   assert.equal((await fetchOnce(config,api,now)).published,1);assert.equal(puts,1);
-  assert.equal((await fetchOnce(config,api,now)).published,0);assert.equal(puts,1);
+  reads=0;for(let i=0;i<30;i++)responses.set('responses/'+randomUUID()+'.json',Buffer.from('{}'));
+  assert.deepEqual(await fetchOnce(config,api,now),{accepted:0,rejected:0,published:0,conflicts:0});assert.equal(puts,1);
+  assert.equal(reads,5); // However many responses there are.
+  // A response published after the listing was read is never overwritten.
+  hidden=true;assert.deepEqual(await fetchOnce(config,api,now),{accepted:0,rejected:0,published:0,conflicts:0});assert.equal(puts,2);hidden=false;
   responses.set('responses/'+status.id+'.json',Buffer.from('different'));
-  assert.equal((await fetchOnce(config,api,now)).conflicts,1);assert.equal(puts,1);
+  assert.equal((await fetchOnce(config,api,now)).conflicts,1);assert.equal(puts,2);
   const duplicate=command('status'),duplicateA=issue(duplicate,2),duplicateB=issue(duplicate,3);
   listed=[duplicateA,duplicateB];
   assert.equal((await fetchOnce(config,api,now)).rejected,2);

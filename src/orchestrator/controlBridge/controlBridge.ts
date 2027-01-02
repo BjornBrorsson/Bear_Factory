@@ -1,8 +1,10 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { createHash, randomUUID } from 'crypto';
+import { JOB_STATES, JobState } from '../executor/jobStore';
+import { WAIT_REASONS, WaitReason } from '../dashboard/ticketExecutions';
 
-export const MAX_COMMAND_BYTES=8192, MAX_RESULT_BYTES=2048, MAX_TTL_MS=24*3600000;
+export const MAX_COMMAND_BYTES=8192, MAX_RESULT_BYTES=16384, MAX_TTL_MS=24*3600000;
 const UUID=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const SHA=/^[0-9a-f]{40}$/;
 const REPO=/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
@@ -26,26 +28,27 @@ export function cleanText(v:unknown,max:number):v is string{
 }
 export const isTicketId=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$/.test(v)&&!v.includes('..')&&cleanText(v,80);
 export const safeTicketLabel=(v:unknown):v is string=>cleanText(v,80)&&/^[\p{L}\p{N}][\p{L}\p{N} ._@/-]{0,79}$/u.test(v);
-export type BridgeAction='status'|'action-status'|'find-ticket'|'assign'|'comment';
+/** A name only; the apply worker decides whether the project has that agent. */
+export const isAgentName=(v:unknown):v is string=>typeof v==='string'&&/^[a-z][a-z0-9-]{0,39}$/.test(v);
+export type BridgeAction='start'|'jobs'|'status'|'action-status'|'find-ticket'|'assign'|'comment';
 interface BaseCommand {version:1;id:string;createdAt:string;expiresAt:string;action:BridgeAction;}
-export type BridgeCommand=BaseCommand & ({action:'status'}|{action:'action-status';actionId:string}|{action:'find-ticket';repository:string;ticketId:string}|{action:'assign'|'comment';repository:string;detailKey:string;blobSha:string;value:string});
-export { assignableAgents as bridgeAgents } from '../dashboard/ticketActions';
-import { assignableAgents as bridgeAgents } from '../dashboard/ticketActions';
+export type BridgeCommand=BaseCommand & ({action:'status'}|{action:'jobs'}|{action:'action-status';actionId:string}|{action:'find-ticket';repository:string;ticketId:string}|{action:'start';repository:string;ticketId:string;agent:string}|{action:'assign'|'comment';repository:string;detailKey:string;blobSha:string;value:string});
 export function validateCommand(input:unknown,expectedId:string,now=Date.now(),checkExpiry=true):BridgeCommand{
  if(!input||typeof input!=='object')throw Error('invalid-command');
  const action=(input as any).action;
  const common=['version','id','action','createdAt','expiresAt'];
- if(!['status','action-status','find-ticket','assign','comment'].includes(action))throw Error('invalid-action');
- const v=exactObject(input,common.concat(action==='status'?[]:action==='action-status'?['actionId']:action==='find-ticket'?['repository','ticketId']:['repository','detailKey','blobSha','value']));
+ if(!['start','jobs','status','action-status','find-ticket','assign','comment'].includes(action))throw Error('invalid-action');
+ const v=exactObject(input,common.concat(action==='status'||action==='jobs'?[]:action==='action-status'?['actionId']:action==='find-ticket'?['repository','ticketId']:action==='start'?['repository','ticketId','agent']:['repository','detailKey','blobSha','value']));
  if(v.version!==1||!isId(v.id)||v.id!==expectedId)throw Error('invalid-ID');
  const created=timestamp(v.createdAt),expires=timestamp(v.expiresAt);
  if(expires<=created||expires-created>MAX_TTL_MS||(checkExpiry&&(now>=expires||created>now+120000)))throw Error('expired-or-invalid-TTL');
  const base={version:1 as const,id:v.id,createdAt:v.createdAt as string,expiresAt:v.expiresAt as string};
- if(action==='status')return {...base,action};
+ if(action==='status'||action==='jobs')return {...base,action};
  if(action==='action-status'){if(!isId(v.actionId))throw Error('invalid-action-ID');return {...base,action,actionId:v.actionId}}
  if(action==='find-ticket'){if(!isRepo(v.repository)||!isTicketId(v.ticketId))throw Error('invalid-ticket-lookup');return {...base,action,repository:v.repository,ticketId:v.ticketId}}
+ if(action==='start'){if(!isRepo(v.repository)||!isTicketId(v.ticketId))throw Error('invalid-ticket-lookup');if(!isAgentName(v.agent))throw Error('invalid-agent');return {...base,action,repository:v.repository,ticketId:v.ticketId,agent:v.agent}}
  if(!isRepo(v.repository)||typeof v.detailKey!=='string'||!/^[a-f0-9]{64}$/.test(v.detailKey)||!isSha(v.blobSha)||!cleanText(v.value,4000))throw Error('invalid-ticket-target');
- if(action==='assign'&&!(bridgeAgents as readonly string[]).includes(v.value))throw Error('invalid-agent');
+ if(action==='assign'&&!isAgentName(v.value))throw Error('invalid-agent');
  return {...base,action,repository:v.repository,detailKey:v.detailKey,blobSha:v.blobSha,value:v.value};
 }
 export function parseJson(raw:Buffer,max:number):unknown{
@@ -63,18 +66,39 @@ export function verifyEnvelope(v:unknown,id:string):VerifiedCommand{
  if(o.version!==1||!isPositiveInt(o.issueNumber)||!isPositiveInt(o.issueId)||!isPositiveInt(o.actorId)||typeof o.commandDigest!=='string'||!/^[a-f0-9]{64}$/.test(o.commandDigest))throw Error('invalid-envelope');
  return {...o,command:validateCommand(o.command,id,Date.now(),false)} as VerifiedCommand;
 }
-const STATES=['accepted','awaiting-orchestration','queued','published','failed','pending','routed','selected','needs-decision','waiting','blocked','merged','review-approved','direct-queued','waiting-for-predecessor','committed','reconciled','not-found','expired','rejected','ok'] as const;
-const CODES=['status','action-status','find-ticket','ambiguous-ticket','assignment-request','comment-request','expired','scope-denied','stale-ticket','completed-ticket','publisher-unavailable','not-found','request-rejected'] as const;
+const STATES=['accepted','awaiting-orchestration','queued','published','failed','pending','routed','selected','needs-decision','waiting','blocked','merged','review-approved','direct-queued','waiting-for-predecessor','committed','reconciled','not-found','with-dispatcher','expired','rejected','ok'] as const;
+const CODES=['status','jobs','executor-unavailable','action-status','find-ticket','ambiguous-ticket','assignment-request','comment-request','expired','scope-denied','stale-ticket','completed-ticket','publisher-unavailable','start-request','agent-unavailable','not-found','request-rejected'] as const;
 export interface BridgeTicketMetadata {repository:string;ticketId:string;column:string|null;assignee:string|null;detailKey:string|null;blobSha:string|null;writeEnabled:boolean;triage:'agent-ready'|'split'|'human-gate'|null;}
-export interface BridgeResult {version:1;id:string;commandDigest:string;action:BridgeAction;state:typeof STATES[number];code:typeof CODES[number];processedAt:string;boards?:number;ready?:number;blocked?:number;agent?:string|null;ticket?:BridgeTicketMetadata;}
+export interface BridgeSession {role:'implementation'|'review';provider:string;sessionId:string|null;state:string;active:boolean;}
+/** The dispatcher's own record of a job. Free text (messages, questions, findings) stays on the server. */
+export interface BridgeJob {state:JobState;/** Set while the job is paused or interrupted. */waitReason:WaitReason|null;retryAt:string|null;recommendedAgent:string|null;active:boolean;updatedAt:string;provider:string|null;hasQuestion:boolean;testsPassed:boolean|null;reviewApproved:boolean|null;prUrl:string|null;sessions:BridgeSession[];}
+/** One line of the overview; `job` is the same record that action-status returns, with the latest session only. */
+export interface BridgeJobRow {repository:string;ticketId:string;agent:string;job:BridgeJob;}
+export const MAX_BRIDGE_SESSIONS=4,MAX_BRIDGE_JOBS=25;
+export const isSessionId=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(v)&&!SECRET.test(v);
+const SESSION_STATES=['running','completed','failed','interrupted'];
+export const isPullUrl=(v:unknown):v is string=>typeof v==='string'&&v.length<=250&&/^https:\/\/github\.com\/[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+\/pull\/[1-9]\d{0,9}$/.test(v);
+function verifyJob(v:unknown):void{
+ // Results saved before these fields existed must stay valid.
+ const j=exactObject(v&&typeof v==='object'&&!('waitReason' in v)?{waitReason:null,retryAt:null,recommendedAgent:null,...v}:v,['state','waitReason','retryAt','recommendedAgent','active','updatedAt','provider','hasQuestion','testsPassed','reviewApproved','prUrl','sessions']);
+ timestamp(j.updatedAt);if(j.retryAt!==null)timestamp(j.retryAt);
+ if((j.waitReason!==null&&!(WAIT_REASONS as readonly unknown[]).includes(j.waitReason))||(j.recommendedAgent!==null&&!isAgentName(j.recommendedAgent)))throw Error('invalid-job-result');
+ if(!(JOB_STATES as readonly unknown[]).includes(j.state)||typeof j.active!=='boolean'||typeof j.hasQuestion!=='boolean'||![null,true,false].includes(j.testsPassed as any)||![null,true,false].includes(j.reviewApproved as any)||(j.provider!==null&&!isAgentName(j.provider))||(j.prUrl!==null&&!isPullUrl(j.prUrl))||!Array.isArray(j.sessions)||j.sessions.length>MAX_BRIDGE_SESSIONS)throw Error('invalid-job-result');
+ for(const raw of j.sessions){const s=exactObject(raw,['role','provider','sessionId','state','active']);if(!['implementation','review'].includes(s.role as string)||!isAgentName(s.provider)||(s.sessionId!==null&&!isSessionId(s.sessionId))||!SESSION_STATES.includes(s.state as string)||typeof s.active!=='boolean')throw Error('invalid-job-result')}
+}
+export interface BridgeResult {version:1;id:string;commandDigest:string;action:BridgeAction;state:typeof STATES[number];code:typeof CODES[number];processedAt:string;boards?:number;ready?:number;blocked?:number;agent?:string|null;/** Agents the dispatcher can start for this project. */agents?:string[];job?:BridgeJob;/** Unfinished jobs first. */jobs?:BridgeJobRow[];moreJobs?:number;dispatcherRunning?:boolean;ticket?:BridgeTicketMetadata;}
 export function verifyResult(v:unknown,e:VerifiedCommand):BridgeResult{
  if(!v||typeof v!=='object')throw Error('invalid-result');
- const allowed=['version','id','commandDigest','action','state','code','processedAt','boards','ready','blocked','agent','ticket'];
+ const allowed=['version','id','commandDigest','action','state','code','processedAt','boards','ready','blocked','agent','agents','job','jobs','moreJobs','dispatcherRunning','ticket'];
  const o=exactObject(v,Object.keys(v).filter(k=>allowed.includes(k)));
  if(o.version!==1||o.id!==e.command.id||o.commandDigest!==e.commandDigest||o.action!==e.command.action||!(STATES as readonly unknown[]).includes(o.state)||!(CODES as readonly unknown[]).includes(o.code))throw Error('invalid-result');
  timestamp(o.processedAt);
- for(const key of ['boards','ready','blocked'])if(o[key]!==undefined&&(typeof o[key]!=='number'||!Number.isSafeInteger(o[key])||o[key]<0))throw Error('invalid-result');
- if(o.agent!==undefined&&o.agent!==null&&!(bridgeAgents as readonly unknown[]).includes(o.agent))throw Error('invalid-result');
+ for(const key of ['boards','ready','blocked','moreJobs'])if(o[key]!==undefined&&(typeof o[key]!=='number'||!Number.isSafeInteger(o[key])||o[key]<0))throw Error('invalid-result');
+ if(o.agent!==undefined&&o.agent!==null&&!isAgentName(o.agent))throw Error('invalid-result');
+ if(o.agents!==undefined&&(!['find-ticket','start','assign'].includes(e.command.action)||!Array.isArray(o.agents)||o.agents.length>20||!o.agents.every(isAgentName)))throw Error('invalid-result');
+ if((o.jobs!==undefined||o.moreJobs!==undefined)&&e.command.action!=='jobs'||o.dispatcherRunning!==undefined&&(!['jobs','action-status'].includes(e.command.action)||typeof o.dispatcherRunning!=='boolean'))throw Error('invalid-job-result');
+ if(o.jobs!==undefined){if(!Array.isArray(o.jobs)||o.jobs.length>MAX_BRIDGE_JOBS)throw Error('invalid-job-result');for(const raw of o.jobs){const r=exactObject(raw,['repository','ticketId','agent','job']);if(!isRepo(r.repository)||!isTicketId(r.ticketId)||!isAgentName(r.agent))throw Error('invalid-job-result');verifyJob(r.job)}}
+ if(o.job!==undefined){if(e.command.action!=='action-status')throw Error('invalid-job-result');verifyJob(o.job)}
  if(o.ticket!==undefined){
   if(e.command.action!=='find-ticket'||o.state!=='ok'||o.code!=='find-ticket')throw Error('invalid-ticket-result');
   const t=exactObject(o.ticket,['repository','ticketId','column','assignee','detailKey','blobSha','writeEnabled','triage']);
@@ -105,7 +129,7 @@ export function immutableWrite(dir:string,name:string,value:unknown,gid?:number)
  try{if(gid!==undefined&&process.platform!=='win32')fs.fchownSync(fd,-1,gid);fs.writeFileSync(fd,content);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
  try{fs.linkSync(temporary,target);return true}catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST')throw e;return false}finally{fs.unlinkSync(temporary)}
 }
-export function listIds(dir:string,max=1000):string[]{
+export function listIds(dir:string,max=10000):string[]{
  const files=fs.readdirSync(dir,{withFileTypes:true}).filter(x=>x.isFile()&&isId(x.name.slice(0,-5))&&x.name.endsWith('.json')).map(x=>x.name.slice(0,-5)).sort();
  if(files.length>max)throw Error('spool-limit');return files;
 }

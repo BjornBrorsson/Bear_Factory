@@ -56,6 +56,23 @@ export function verifyIssue(issue:any,proof:any,config:FetchConfig,now:number):V
  return {version:1,issueNumber:issue.number,issueId:issue.id,actorId:issue.user.id,commandDigest:digest(raw),command};
 }
 const resultPath=(id:string)=>'responses/'+id+'.json';
+/** Blob IDs of all published responses, read with two requests however many there are. */
+async function publishedResponses(base:string,rootTree:unknown,api:BridgeGitHub):Promise<Map<string,string>>{
+ const tree=async(sha:unknown)=>{
+  if(!isGitObjectId(sha))throw Error('invalid-tree');
+  const value=(await api.get(base+'/git/trees/'+sha)).value;
+  if(value?.sha!==sha||value.truncated!==false||!Array.isArray(value.tree))throw Error('invalid-tree');
+  return value.tree as any[];
+ };
+ const published=new Map<string,string>(),folder=(await tree(rootTree)).find(e=>e?.path==='responses');
+ if(!folder)return published;
+ if(folder.type!=='tree')throw Error('invalid-tree');
+ for(const entry of await tree(folder.sha)){
+  if(typeof entry?.path!=='string'||!isGitObjectId(entry.sha))throw Error('invalid-tree');
+  published.set('responses/'+entry.path,entry.sha);
+ }
+ return published;
+}
 const contents=(base:string,p:string,ref:string)=>base+'/contents/'+p+'?ref='+encodeURIComponent(ref);
 export async function fetchOnce(config:FetchConfig,api:BridgeGitHub,now=Date.now()):Promise<{accepted:number;rejected:number;published:number;conflicts:number}>{
  const base='/repos/'+config.repository,result={accepted:0,rejected:0,published:0,conflicts:0};
@@ -63,6 +80,7 @@ export async function fetchOnce(config:FetchConfig,api:BridgeGitHub,now=Date.now
  checkRepository((await api.get(base)).value,config);
  const branch=(await api.get(base+'/branches/'+encodeURIComponent(config.defaultBranch))).value;
  const head=branch?.commit?.sha;if(!isGitObjectId(head))throw Error('invalid-default-branch');
+ const published=await publishedResponses(base,branch.commit.commit?.tree?.sha,api);
  // Collect a bounded window first so duplicate command IDs cannot select one arbitrarily.
  const issues:any[]=[];let exhausted=false;
  for(let page=1;page<=5;page++){
@@ -81,8 +99,7 @@ export async function fetchOnce(config:FetchConfig,api:BridgeGitHub,now=Date.now
   try{
    const expectedId=listed.title.slice('Factory command '.length);
    if(ids.get(expectedId)!==1||!isId(expectedId)||!isPositiveInt(listed.number))throw Error('duplicate-or-invalid-command');
-   const existing=(await api.get(contents(base,resultPath(expectedId),head),true));
-   if(existing.status!==404)continue; // durable response avoids replay after disk loss
+   if(published.has(resultPath(expectedId)))continue; // durable response avoids replay after disk loss
    const issue=(await api.get(base+'/issues/'+listed.number)).value;
    if(issue?.id!==listed.id||issue?.number!==listed.number||issue?.title!==listed.title||issue?.created_at!==listed.created_at||issue?.updated_at!==listed.updated_at||issue?.body!==listed.body)throw Error('issue-changed-during-read');
    const proof=await api.issueEditProof(config.repository,listed.number);
@@ -102,14 +119,10 @@ export async function fetchOnce(config:FetchConfig,api:BridgeGitHub,now=Date.now
    const raw=secureRead(path.join(config.resultDir,id+'.json'),MAX_RESULT_BYTES,config.resultOwnerUid);
    const document=verifyResult(parseJson(raw,MAX_RESULT_BYTES),env);
    const expected=Buffer.from(JSON.stringify(document)+'\n');
-   // Re-check private repo identity before every write; never include SHA or overwrite an existing response.
+   const existing=published.get(resultPath(id));
+   if(existing){if(gitBlob(expected,existing.length)!==existing)result.conflicts++;continue}
+   // Re-check private repo identity before every write. Without a SHA, GitHub refuses to overwrite an existing response.
    checkRepository((await api.get(base)).value,config);
-   const current=await api.get(contents(base,resultPath(id),config.defaultBranch),true);
-   if(current.status!==404){
-    const old=decodeContent(current.value,resultPath(id),undefined,MAX_RESULT_BYTES);
-    if(!old.equals(expected))result.conflicts++;
-    continue;
-   }
    const put=await api.put(base+'/contents/'+resultPath(id),{message:'Publish verified command response '+id,content:expected.toString('base64'),branch:config.defaultBranch});
    if(put.status===201)result.published++;
    else if(put.status===409||put.status===422){

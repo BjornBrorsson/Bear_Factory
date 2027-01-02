@@ -1,3 +1,4 @@
+import { runTicketExecutor } from '../executor/runTicketExecutor';
 import * as path from 'path';
 import * as fs from 'fs';
 import { DaemonClient } from '../daemon/daemonClient';
@@ -107,6 +108,13 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
         return {exitCode:0,output:JSON.stringify(await processReviewQuestions(config))};
       }
 
+      case 'execute-tickets': {
+        const once = args[3] === '--once';
+        if (args[1] !== '--config' || !args[2] || args.length !== (once ? 4 : 3)) throw new Error('Usage: execute-tickets --config <private file> [--once]');
+        await runTicketExecutor(path.resolve(workspaceRoot, args[2]), once);
+        return { exitCode: 0, output: once ? 'Ticket executor pass finished' : 'Ticket executor stopped' };
+      }
+
       case 'merge-code-prs': {
         if(args.length!==3||args[1]!=='--config'||!args[2])throw new Error('Usage: merge-code-prs --config <private file>');
         const config=JSON.parse(fs.readFileSync(path.resolve(workspaceRoot,args[2]),'utf8'));
@@ -190,6 +198,7 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
         let codePublications: string | undefined;
         let codeTests: string | undefined;
         let scopePlans: string | undefined;
+        let ticketExecutions: string | undefined;
         let publishQueue: string | undefined;
         let publishResults: string | undefined;
         let directTicketLane:DirectTicketLaneConfig|undefined;
@@ -216,6 +225,10 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
             const flag=args[i],value=args[++i];
             if(!value||value.startsWith('--'))throw new Error('Missing execution metadata directory');
             if(flag==='--jobs')jobDirectory=path.resolve(workspaceRoot,value);else if(flag==='--code-results')codeResults=path.resolve(workspaceRoot,value);else if(flag==='--code-publications')codePublications=path.resolve(workspaceRoot,value);else if(flag==='--code-tests')codeTests=path.resolve(workspaceRoot,value);else scopePlans=path.resolve(workspaceRoot,value);
+          } else if (args[i] === '--ticket-executions') {
+            const value = args[++i];
+            if (!value || value.startsWith('--')) throw new Error('Missing ticket executor job directory');
+            ticketExecutions = path.resolve(workspaceRoot, value);
           } else if (args[i] === '--review-evidence') {
             const value=args[++i];if(!value||value.startsWith('--')) throw new Error('Missing private review evidence config');reviewEvidenceFile=path.resolve(workspaceRoot,value);
           } else if (args[i] === '--capacity-snapshot') {
@@ -241,7 +254,7 @@ export async function runCli(args: string[], workspaceRoot: string = process.cwd
         if(codePublications&&(!jobDirectory||!codeResults||codePublications===jobDirectory||codePublications===codeResults))throw new Error('--code-publications requires distinct --jobs and --code-results directories');
         if(codeTests&&(!jobDirectory||!codeResults||!codePublications||new Set([jobDirectory,codeResults,codePublications,codeTests]).size!==4))throw new Error('--code-tests requires distinct --jobs, --code-results and --code-publications directories');
         if(scopePlans&&[jobDirectory,codeResults,codePublications,codeTests,publishQueue,publishResults].includes(scopePlans))throw new Error('--scope-plans requires a separate directory');
-        const server = await startFactoryDashboard({ workspaceRoot, boardPaths: noLocalBoards ? [] : boards.length ? boards : undefined, snapshotFile, capacityFile, jobDirectory, codeResults, codePublications, codeTests, scopePlans, controlFile, reviewEvidenceFile, machineControlFile, publishQueue, publishResults, directTicketLane,port });
+        const server = await startFactoryDashboard({ workspaceRoot, boardPaths: noLocalBoards ? [] : boards.length ? boards : undefined, snapshotFile, capacityFile, jobDirectory, codeResults, codePublications, codeTests, scopePlans, ticketExecutions, controlFile, reviewEvidenceFile, machineControlFile, publishQueue, publishResults, directTicketLane,port });
         return { exitCode: 0, output: 'Factory dashboard listening locally on http://127.0.0.1:' + server.port };
       }
 

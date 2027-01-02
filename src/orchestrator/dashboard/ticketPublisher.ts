@@ -42,11 +42,18 @@ export class TicketPublishQueue {
     }return fs.existsSync(file(this.queue,id))?{state:'queued'}:undefined;
   }
 }
-export class GitHubError extends Error{constructor(readonly status:number){super('GitHub API status '+status)}}
+export class GitHubError extends Error{constructor(readonly status:number,readonly reason?:string,readonly retryAt?:number){super('GitHub API status '+status)}}
+/** When GitHub accepts requests again, if it refused one because a request limit is used up. */
+export function limitEnds(status:number,headers:Pick<Headers,'get'>,now=Date.now()):number|undefined{
+  if(status!==403&&status!==429)return undefined;
+  const after=Number(headers.get('retry-after')),reset=Number(headers.get('x-ratelimit-reset'));
+  const at=after>0?now+after*1000:headers.get('x-ratelimit-remaining')==='0'&&reset>0?reset*1000:status===429?now+60000:undefined;
+  return at&&Math.min(Math.max(at,now+10000),now+65*60000);
+}
 export type GitHubRequest=(repository:string,token:string,method:string,suffix:string,body?:unknown)=>Promise<any>;
 export async function github(repository:string,token:string,method:string,suffix:string,body?:unknown):Promise<any>{
   const r=await fetch('https://api.github.com/repos/'+repository+suffix,{method,headers:{Authorization:'Bearer '+token,Accept:'application/vnd.github+json','User-Agent':'agentic-kanban-factory','X-GitHub-Api-Version':'2022-11-28','Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body),redirect:'error',signal:AbortSignal.timeout(20000)});
-  if(!r.ok)throw new GitHubError(r.status);return r.json();
+  if(!r.ok)throw new GitHubError(r.status,undefined,limitEnds(r.status,r.headers));return r.json();
 }
 export function credential(project:TicketPublishProject){const s=fs.lstatSync(project.credentialFile);if(!s.isFile()||(process.platform!=='win32'&&(s.mode&0o077)!==0))throw new Error('Publisher credential unavailable');const token=fs.readFileSync(project.credentialFile,'utf8').trim();if(!token||/[\r\n]/.test(token))throw new Error('Publisher credential unavailable');return token}
 function validUrl(url:unknown,repo:string):url is string{return typeof url==='string'&&url.startsWith('https://github.com/'+repo+'/pull/')&&/^\d+$/.test(url.slice(('https://github.com/'+repo+'/pull/').length))}

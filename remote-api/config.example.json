@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "enabled": false,
+  "port": 8775,
+  "identity": {
+    "issuer": "https://example.cloudflareaccess.com",
+    "audience": "REPLACE_WITH_DISTINCT_REMOTE_READ_APP_AUDIENCE",
+    "ownerAudience": "REPLACE_WITH_EXISTING_OWNER_APP_AUDIENCE",
+    "otherAudiences": [
+      "REPLACE_WITH_EACH_OTHER_MACHINE_APP_AUDIENCE"
+    ],
+    "serviceClientId": "replace-with-new-scoped-machine-client-id.access",
+    "minIssuedAt": 1,
+    "maxTokenLifetimeSeconds": 900
+  },
+  "portfolio": {
+    "file": "/path/to/private/published/portfolio.json",
+    "publisherUid": 1001,
+    "maxAgeSeconds": 900
+  },
+  "capacity": {
+    "file": "/path/to/private/published/capacity.json",
+    "publisherUid": 1002,
+    "maxAgeSeconds": 1800
+  },
+  "sessionObservations": {
+    "file": "/path/to/private/published/sessions.json",
+    "publisherUid": 1003,
+    "maxAgeSeconds": 300
+  },
+  "jobs": {
+    "file": "/path/to/private/published/executions.json",
+    "publisherUid": 1004,
+    "maxAgeSeconds": 300
+  },
+  "start": {
+    "directory": "/path/to/private/start-requests",
+    "agents": ["auto", "codex", "claude-code"],
+    "projects": ["example-project"]
+  },
+  "sessionProjectAliases": ["example-project"],
+  "projects": [
+    {
+      "alias": "example-project",
+      "board": "Example board",
+      "repository": "example/example-project"
+    }
+  ],
+  "providers": [
+    {
+      "alias": "example-provider",
+      "name": "Example provider name",
+      "windows": [
+        {
+          "alias": "weekly",
+          "name": "Weekly"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,175 @@
+{
+  "schemaVersion": 1,
+  "jobDirectory": "/var/lib/factory-executor/jobs",
+  "workRoot": "/var/lib/factory-executor/work",
+  "snapshotFile": "/var/lib/factory/portfolio-snapshot.json",
+  "capacityFile": "/var/lib/factory/capacity.json",
+  "capacityMaxAgeMinutes": 30,
+  "executionSnapshotFile": "/var/lib/factory-executor/published/executions.json",
+  "startRequests": {
+    "directory": "/var/lib/factory-start-requests",
+    "uid": 2003
+  },
+  "actionsRoot": "/var/lib/factory/actions",
+  "acceptAssignmentsAfter": "2030-01-01T00:00:00Z",
+  "maxAttempts": 3,
+  "pollSeconds": 30,
+  "maxLocalSessions": 2,
+  "providers": [
+    {
+      "id": "codex",
+      "kind": "codex",
+      "executable": "/usr/local/bin/codex",
+      "model": "your-codex-model",
+      "home": "/var/lib/agent-codex",
+      "uid": 2001,
+      "gid": 2001,
+      "capacityName": "Codex",
+      "maxUsedPercent": 85
+    },
+    {
+      "id": "claude-code",
+      "kind": "claude",
+      "executable": "/usr/local/bin/claude",
+      "model": "sonnet",
+      "home": "/var/lib/agent-claude",
+      "uid": 2002,
+      "gid": 2002,
+      "capacityName": "Claude Code",
+      "maxUsedPercent": 85
+    },
+    {
+      "id": "antigravity",
+      "kind": "antigravity",
+      "executable": "/usr/local/bin/agy",
+      "model": "your-antigravity-model",
+      "home": "/var/lib/agent-antigravity",
+      "uid": 2006,
+      "gid": 2006,
+      "capacityName": "Antigravity",
+      "maxUsedPercent": 85,
+      "confine": {
+        "executable": "/usr/bin/bwrap",
+        "writable": [
+          "/var/lib/agent-antigravity/.gemini",
+          "/var/lib/agent-antigravity/.cache"
+        ]
+      }
+    },
+    {
+      "id": "devin-cli-pro",
+      "kind": "devin",
+      "executable": "/usr/local/bin/devin",
+      "model": "your-devin-model",
+      "home": "/var/lib/agent-devin-pro",
+      "uid": 2004,
+      "gid": 2004,
+      "capacityName": "Devin Pro",
+      "maxUsedPercent": 85,
+      "confine": {
+        "executable": "/usr/bin/bwrap",
+        "writable": [
+          "/var/lib/agent-devin-pro/.local/share/devin",
+          "/var/lib/agent-devin-pro/.devin",
+          "/var/lib/agent-devin-pro/.cache"
+        ],
+        "readOnly": [
+          "/var/lib/agent-devin-pro/.local/share/devin/cli/_versions"
+        ]
+      }
+    },
+    {
+      "id": "devin-cli-max",
+      "kind": "devin",
+      "executable": "/usr/local/bin/devin",
+      "model": "your-devin-model",
+      "home": "/var/lib/agent-devin-max",
+      "uid": 2005,
+      "gid": 2005,
+      "capacityName": "Devin Max",
+      "maxUsedPercent": 85,
+      "confine": {
+        "executable": "/usr/bin/bwrap",
+        "writable": [
+          "/var/lib/agent-devin-max/.local/share/devin",
+          "/var/lib/agent-devin-max/.devin",
+          "/var/lib/agent-devin-max/.cache"
+        ],
+        "readOnly": [
+          "/var/lib/agent-devin-max/.local/share/devin/cli/_versions"
+        ]
+      }
+    },
+    {
+      "id": "devin-cloud-pro",
+      "kind": "devin-cloud",
+      "executable": "/usr/local/bin/devin",
+      "model": "cloud",
+      "home": "/var/lib/agent-devin-pro",
+      "uid": 2004,
+      "gid": 2004,
+      "capacityName": "Devin Pro",
+      "maxUsedPercent": 85,
+      "timeoutMinutes": 180
+    },
+    {
+      "id": "devin-cloud-max",
+      "kind": "devin-cloud",
+      "executable": "/usr/local/bin/devin",
+      "model": "cloud",
+      "home": "/var/lib/agent-devin-max",
+      "uid": 2005,
+      "gid": 2005,
+      "capacityName": "Devin Max",
+      "maxUsedPercent": 85,
+      "timeoutMinutes": 180
+    }
+  ],
+  "projects": [
+    {
+      "name": "Example",
+      "repository": "example/project",
+      "repositoryId": 123456789,
+      "ticketRoot": "Tickets",
+      "credentialFile": "/etc/factory-executor/example.token",
+      "providers": [
+        "codex",
+        "claude-code",
+        "antigravity",
+        "devin-cli-pro",
+        "devin-cli-max",
+        "devin-cloud-pro",
+        "devin-cloud-max"
+      ],
+      "autoStart": false,
+      "merge": "owner",
+      "setup": [
+        [
+          "npm",
+          "ci"
+        ]
+      ],
+      "verify": [
+        [
+          "npm",
+          "test"
+        ]
+      ]
+    },
+    {
+      "name": "CI-only example",
+      "repository": "example/ci-only",
+      "repositoryId": 987654321,
+      "ticketRoot": "Tickets",
+      "credentialFile": "/etc/factory-executor/ci-only.token",
+      "providers": [
+        "claude-code",
+        "codex"
+      ],
+      "merge": "auto",
+      "requiredChecks": [
+        "build"
+      ]
+    }
+  ]
+}
