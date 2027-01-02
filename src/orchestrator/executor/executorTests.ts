@@ -1,5 +1,5 @@
 import { checkCapacity, rememberReadings } from './capacityGate';
-import { takenIds, workLogText } from './ticketChange';
+import { dependencyIds, takenIds, workLogText } from './ticketChange';
 import * as assert from 'node:assert/strict';
 import * as cp from 'child_process';
 import * as fs from 'fs';
@@ -352,6 +352,16 @@ inWorld('dependencies must be completed first', { [PATH]: ticket('DEM-2', 'Set t
   assert.equal(job.state, 'paused');
   assert.match(job.message, /DEM-3/);
   assert.ok(!job.message.includes('DEM-1'));
+});
+inWorld('a dependency field that says none does not hold a ticket back', { [PATH]: ticket('DEM-2', 'Set the value', '', '| **Depends On** | — (three.js is already in site/lib, see DEM-9) |\n') }, async w => {
+  const ids = (field: string) => dependencyIds(field.split(',').map(s => s.trim()));
+  for (const none of ['', '—', '-', 'None', 'none yet', 'Ingen', 'N/A', '— (a, b)', '– inget kvar']) assert.deepEqual(ids(none), [], none);
+  assert.deepEqual(ids('DEM-1 (first), DEM-3 and DEM-4; A-B-12'), ['DEM-1', 'DEM-3', 'DEM-4', 'A-B-12']);
+  assert.deepEqual(ids('T0, the new login page'), ['T0', 'the new login page']);
+  w.action('assign', 'codex', PATH);
+  w.plan(FIX, APPROVE);
+  const job = await w.run();
+  assert.equal(job.state, 'completed', job.message);
 });
 inWorld('a CI-only project merges on its required checks', basic, async w => {
   Object.assign(w.config.projects[0], { verify: undefined, requiredChecks: ['build'] });
