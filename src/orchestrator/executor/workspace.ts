@@ -1,7 +1,7 @@
 import * as cp from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
-import { killGroup, runnerEnvironment } from './providerSession';
+import { killGroup, killLeftovers, runMark, runnerEnvironment } from './providerSession';
 
 export interface RunAs { uid?: number; gid?: number; home: string; path?: string; }
 const MAX_NEW_TICKETS = 30;
@@ -104,7 +104,9 @@ export class JobWorkspace {
    */
   public commit(options: { base: string; parents: string[]; ticketRoot: string; ticket: { from: string; to: string; markdown: string }; message: string }): { sha: string; files: string[] } {
     const tree = this.tree('work'), { base, ticketRoot, ticket } = options;
-    this.git(['read-tree', '--reset', options.parents[0]]);
+    // Without the old index, Git reads every file again instead of trusting sizes and whole-second times.
+    fs.rmSync(path.join(this.gitDir, 'index'), { force: true });
+    this.git(['read-tree', options.parents[0]]);
     this.git(['add', '-A', '--', '.'], { tree });
     // A merge can bring in files that are tracked although an ignore rule matches them; 'add' would drop those.
     for (const parent of options.parents.slice(1)) this.git(['update-index', '-z', '--add', '--remove', '--stdin'], { tree, input: this.git(['ls-tree', '-r', '-z', '--name-only', parent]) });
@@ -180,8 +182,9 @@ export class JobWorkspace {
 export function runCommand(argv: string[], cwd: string, as: RunAs, timeoutMinutes: number, signal?: AbortSignal): Promise<CommandResult> {
   return new Promise(resolve => {
     let output = '', reason = '', settled = false;
+    const mark = runMark();
     const child = cp.spawn(argv[0], argv.slice(1), {
-      cwd, env: runnerEnvironment(as.home, as.path), stdio: ['ignore', 'pipe', 'pipe'], detached: true, ...(as.uid === undefined ? {} : { uid: as.uid, gid: as.gid })
+      cwd, env: { ...runnerEnvironment(as.home, as.path), ...mark }, stdio: ['ignore', 'pipe', 'pipe'], detached: true, ...(as.uid === undefined ? {} : { uid: as.uid, gid: as.gid })
     });
     const stop = (why: string) => { reason = why; if (child.pid) killGroup(child.pid); };
     const timer = setTimeout(() => stop('The command exceeded its time limit.'), timeoutMinutes * 60000);
@@ -196,6 +199,7 @@ export function runCommand(argv: string[], cwd: string, as: RunAs, timeoutMinute
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
       if (child.pid) killGroup(child.pid);
+      killLeftovers(mark, as);
       resolve({ exitCode: code, output: (output + (extra || reason ? '\n' + (extra || reason) : '')).trim() });
     };
     child.once('error', e => finish(127, e.message));

@@ -27,6 +27,7 @@ const dir=path.dirname(process.argv[1]),args=process.argv.slice(2),codex=path.ba
 const plan=path.join(dir,'plan.json'),steps=JSON.parse(fs.readFileSync(plan,'utf8')),step=steps.shift()||{};
 fs.writeFileSync(plan,JSON.stringify(steps));
 const prompt=fs.readFileSync(0,'utf8');
+if(step.leave){const c=cp.spawn('sleep',['300'],{detached:true,stdio:'ignore'});c.unref();fs.writeFileSync(step.leave,String(c.pid));}
 const at=args.indexOf(codex?'resume':'--resume'),id=at>=0?args[at+1]:(codex?'thread-':'session-')+Math.random().toString(16).slice(2,12);
 fs.appendFileSync(path.join(dir,'calls.jsonl'),JSON.stringify({codex,args,prompt,id,cwd:process.cwd(),env:Object.keys(process.env),files:fs.readdirSync('.'),uid:process.getuid(),seesGit:(()=>{try{fs.readdirSync('../git');return true}catch{return false}})()})+'\\n');
 const out=e=>console.log(JSON.stringify(e));
@@ -606,6 +607,23 @@ inWorld('a job that its agent blocked continues with its unsaved work, one that 
   w.plan(FIX, APPROVE);
   await w.run();
   assert.equal(w.jobs().length, 2);
+});
+inWorld('a session that exceeds its time limit continues with its work, and nothing it started stays behind', basic, async w => {
+  w.action('assign', 'codex', PATH);
+  for (const p of w.config.providers) p.timeoutMinutes = 0.03;
+  w.plan({ write: { 'value.txt': '2\n' }, leave: 'pid.txt', hang: true });
+  const stopped = await w.run();
+  assert.deepEqual([stopped.state, stopped.attempts, stopped.cutOffs], ['interrupted', 0, 1], stopped.message);
+  assert.match(stopped.message, /time limit/);
+  const tree = path.join(w.config.workRoot, stopped.id, 'work'), pid = Number(fs.readFileSync(path.join(tree, 'pid.txt'), 'utf8'));
+  for (let i = 0; i < 40 && processStart(pid); i++) await new Promise(r => setTimeout(r, 50));
+  assert.equal(processStart(pid), undefined);
+  assert.equal(fs.readFileSync(path.join(tree, 'value.txt'), 'utf8'), '2\n');
+  for (const p of w.config.providers) p.timeoutMinutes = 1;
+  w.plan({}, APPROVE);
+  assert.equal((await w.run()).state, 'completed');
+  const c = w.calls();
+  assert.equal(c[1].id, c[0].id);
 });
 inWorld('a used-up GitHub request limit is waited out and never counts as an error', basic, async w => {
   const headers = (h: Record<string, string>) => new Headers(h), now = 1_800_000_000_000;
