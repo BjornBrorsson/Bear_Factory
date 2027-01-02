@@ -129,7 +129,7 @@ export function immutableWrite(dir:string,name:string,value:unknown,gid?:number)
  try{if(gid!==undefined&&process.platform!=='win32')fs.fchownSync(fd,-1,gid);fs.writeFileSync(fd,content);fs.fsyncSync(fd)}finally{fs.closeSync(fd)}
  try{fs.linkSync(temporary,target);return true}catch(e){if((e as NodeJS.ErrnoException).code!=='EEXIST')throw e;return false}finally{fs.unlinkSync(temporary)}
 }
-export function listIds(dir:string,max=1000):string[]{
+export function listIds(dir:string,max=10000):string[]{
  const files=fs.readdirSync(dir,{withFileTypes:true}).filter(x=>x.isFile()&&isId(x.name.slice(0,-5))&&x.name.endsWith('.json')).map(x=>x.name.slice(0,-5)).sort();
  if(files.length>max)throw Error('spool-limit');return files;
 }

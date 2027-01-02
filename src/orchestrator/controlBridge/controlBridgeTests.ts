@@ -173,11 +173,14 @@ async function main(){
   const many=run('action-status',{actionId:started}).r;
   assert.equal(many.job!.sessions.length,4);assert.equal(many.job!.prUrl,null);assert.ok(JSON.stringify(many).length<2048);
   assert.equal(applyCommand(envelope,acl,now+2*3600000).state,'expired');
-  const responses=new Map<string,Buffer>();let puts=0;let listed:any[]=[first];
+  const responses=new Map<string,Buffer>();let puts=0,reads=0;const rootTree='1'.repeat(64),responseTree='2'.repeat(64);let hidden=false;let listed:any[]=[first];
   const api:BridgeGitHub={
    async get(route){
+    reads++;
     if(route==='/repos/'+repo)return {status:200,value:repoData};
-    if(route.includes('/branches/'))return {status:200,value:{commit:{sha:revision+revision.slice(0,24)}}};
+    if(route.includes('/branches/'))return {status:200,value:{commit:{sha:revision+revision.slice(0,24),commit:{tree:{sha:rootTree}}}}};
+    if(route.endsWith('/git/trees/'+rootTree))return {status:200,value:{sha:rootTree,truncated:false,tree:responses.size&&!hidden?[{path:'README.md',type:'blob',sha:'3'.repeat(64)},{path:'responses',type:'tree',sha:responseTree}]:[]}};
+    if(route.endsWith('/git/trees/'+responseTree))return {status:200,value:{sha:responseTree,truncated:false,tree:[...responses].map(([p,raw])=>({path:p.split('/')[1],type:'blob',sha:gitBlob(raw,64)}))}};
     if(route.includes('/issues?'))return {status:200,value:listed};
     if(route.endsWith('/issues/1'))return {status:200,value:first};
     if(route.includes('/contents/responses/')){
@@ -186,7 +189,7 @@ async function main(){
     }
     throw Error('unexpected-route');
    },
-   async put(route,body:any){assert.equal(route,'/repos/'+repo+'/contents/responses/'+status.id+'.json');assert.equal(body.branch,'main');assert.equal(body.sha,undefined);puts++;responses.set('responses/'+status.id+'.json',Buffer.from(body.content,'base64'));return {status:201,value:{}}},
+   async put(route,body:any){assert.equal(route,'/repos/'+repo+'/contents/responses/'+status.id+'.json');assert.equal(body.branch,'main');assert.equal(body.sha,undefined);puts++;if(responses.has('responses/'+status.id+'.json'))return {status:422,value:null};responses.set('responses/'+status.id+'.json',Buffer.from(body.content,'base64'));return {status:201,value:{}}},
    async issueEditProof(){return proof(first)}
   };
   assert.deepEqual(await fetchOnce(config,api,now),{accepted:1,rejected:0,published:0,conflicts:0});
@@ -197,9 +200,13 @@ async function main(){
   assert.equal(immutableWrite(resultDir,status.id+'.json',response),true);
   assert.equal(immutableWrite(resultDir,status.id+'.json',{...response,ready:999}),false);
   assert.equal((await fetchOnce(config,api,now)).published,1);assert.equal(puts,1);
-  assert.equal((await fetchOnce(config,api,now)).published,0);assert.equal(puts,1);
+  reads=0;for(let i=0;i<30;i++)responses.set('responses/'+randomUUID()+'.json',Buffer.from('{}'));
+  assert.deepEqual(await fetchOnce(config,api,now),{accepted:0,rejected:0,published:0,conflicts:0});assert.equal(puts,1);
+  assert.equal(reads,5); // However many responses there are.
+  // A response published after the listing was read is never overwritten.
+  hidden=true;assert.deepEqual(await fetchOnce(config,api,now),{accepted:0,rejected:0,published:0,conflicts:0});assert.equal(puts,2);hidden=false;
   responses.set('responses/'+status.id+'.json',Buffer.from('different'));
-  assert.equal((await fetchOnce(config,api,now)).conflicts,1);assert.equal(puts,1);
+  assert.equal((await fetchOnce(config,api,now)).conflicts,1);assert.equal(puts,2);
   const duplicate=command('status'),duplicateA=issue(duplicate,2),duplicateB=issue(duplicate,3);
   listed=[duplicateA,duplicateB];
   assert.equal((await fetchOnce(config,api,now)).rejected,2);

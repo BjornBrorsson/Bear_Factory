@@ -14,7 +14,7 @@ import { SessionEventReader } from './sessionEvents';
 import { writeStartRequest } from './startRequests';
 import { TicketExecutor } from './ticketExecutor';
 import { TicketActionStore } from '../dashboard/ticketActions';
-import { GitHubError } from '../dashboard/ticketPublisher';
+import { GitHubError, limitEnds } from '../dashboard/ticketPublisher';
 import { readExecutorAgents, readTicketExecutions } from '../dashboard/ticketExecutions';
 
 /**
@@ -95,6 +95,8 @@ class World {
   public readonly pulls: any[] = [];
   /** Path parts that GitHub answers with 403. */
   public denied: string[] = [];
+  /** When set, GitHub's request limit is used up until then. */
+  public limitedUntil?: number;
   public checks: any[] = [];
   public mergeableState = 'clean';
   public repository: any = { id: 42, full_name: 'example/demo', private: true, default_branch: 'main' };
@@ -164,6 +166,7 @@ class World {
       log: text => this.logs.push(text),
       request: async (_repository, token, method, suffix, body: any) => {
         assert.equal(token, 'synthetic-token');
+        if (this.limitedUntil && suffix !== '') throw new GitHubError(403, undefined, this.limitedUntil);
         if (method === 'GET' && suffix === '') return this.repository;
         if (method === 'GET' && suffix.startsWith('/pulls?')) return this.pulls;
         if (method === 'POST' && suffix === '/pulls') { const pr = { number: this.pulls.length + 1, state: 'open', merged: false, body: body.body, head: { ref: body.head } }; this.pulls.push(pr); return pr; }
@@ -593,6 +596,30 @@ inWorld('a job that its agent blocked continues with its unsaved work, one that 
   w.plan(FIX, APPROVE);
   await w.run();
   assert.equal(w.jobs().length, 2);
+});
+inWorld('a used-up GitHub request limit is waited out and never counts as an error', basic, async w => {
+  const headers = (h: Record<string, string>) => new Headers(h), now = 1_800_000_000_000;
+  assert.equal(limitEnds(403, headers({ 'x-ratelimit-remaining': '12', 'x-ratelimit-reset': '1800001200' }), now), undefined);
+  assert.equal(limitEnds(403, headers({ 'x-ratelimit-remaining': '0', 'x-ratelimit-reset': '1800001200' }), now), now + 1200000);
+  assert.equal(limitEnds(429, headers({ 'retry-after': '30' }), now), now + 30000);
+  assert.equal(limitEnds(404, headers({ 'retry-after': '30' }), now), undefined);
+  w.config.projects[0].merge = 'owner';
+  w.action('assign', 'codex', PATH);
+  w.plan(FIX, APPROVE);
+  const until = Date.now() + 20 * 60000;
+  w.limitedUntil = until;
+  let job = await w.run();
+  assert.deepEqual([job.state, job.errors || 0, job.notBefore], ['paused', 0, new Date(until + 10000).toISOString()], job.message);
+  assert.match(job.message, /request limit/);
+  w.limitedUntil = undefined;
+  job = await w.run();
+  assert.equal(job.state, 'needs-owner', job.message);
+  w.limitedUntil = until;
+  job = await w.run();
+  assert.deepEqual([job.state, job.errors || 0, job.notBefore], ['needs-owner', 0, new Date(until + 10000).toISOString()]);
+  w.limitedUntil = undefined;
+  w.pulls[0].merged = true;
+  assert.equal((await w.run()).state, 'completed');
 });
 inWorld('a killed process continues in its session, but not for ever', basic, async w => {
   w.action('assign', 'codex', PATH);

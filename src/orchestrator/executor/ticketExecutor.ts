@@ -262,12 +262,19 @@ export class TicketExecutor {
         else this.store.transition(job, e.state, e.message);
       } else {
         // Network trouble and unexpected local errors are retried a few times, then reported as a failure.
-        job.errors = (job.errors || 0) + 1;
-        job.notBefore = new Date(Date.now() + Math.min(60, 2 ** job.errors) * 60000).toISOString();
-        const text = e instanceof GitHubError ? 'GitHub answered with status ' + e.status + '.' : message(e);
+        // A used-up request limit ends by itself, so waiting for that is not an error of the job.
+        const limited = e instanceof GitHubError ? e.retryAt : undefined;
+        if (!limited) job.errors = (job.errors || 0) + 1;
+        const wait = Math.min(job.state === 'needs-owner' ? 10 : 60, 2 ** (job.errors || 0)) * 60000;
+        job.notBefore = new Date(limited ? limited + 10000 : Date.now() + wait).toISOString();
+        if (limited && job.state !== 'needs-owner') {
+          this.store.transition(job, 'paused', 'The GitHub request limit is used up for now. It will be tried again.');
+          return;
+        }
+        const text = limited ? 'The GitHub request limit is used up for now.' : e instanceof GitHubError ? 'GitHub answered with status ' + e.status + '.' : message(e);
         // A question to the owner stays open while GitHub is unreachable.
         if (job.state === 'needs-owner') { this.log('Job ' + job.id + ': ' + text); this.store.save(job); }
-        else this.store.transition(job, job.errors >= 6 ? 'failed' : 'paused', text + (job.errors >= 6 ? ' It did not recover after several tries.' : ' It will be tried again.'));
+        else this.store.transition(job, job.errors! >= 6 ? 'failed' : 'paused', text + (job.errors! >= 6 ? ' It did not recover after several tries.' : ' It will be tried again.'));
       }
     }
     if (job.state === 'completed') new JobWorkspace(path.join(this.config.workRoot, job.id), '', undefined, { name: '', email: '' }).remove();
@@ -630,7 +637,7 @@ export class TicketExecutor {
       return;
     }
     if (pr.state === 'closed') throw new Stop('blocked', 'Pull request ' + job.prNumber + ' was closed without merging.');
-    if (job.state === 'needs-owner') { job.notBefore = new Date(Date.now() + 5 * 60000).toISOString(); this.store.save(job); return; }
+    if (job.state === 'needs-owner') { job.errors = 0; job.notBefore = new Date(Date.now() + 5 * 60000).toISOString(); this.store.save(job); return; }
     if (pr.head?.sha !== job.headSha) throw new Stop('needs-owner', 'Somebody else changed the pull request branch. Please review and merge it.');
 
     const waitedTooLong = Date.now() - Date.parse(job.ciSince!) > (project.ciTimeoutMinutes ?? 120) * 60000;
@@ -667,7 +674,7 @@ export class TicketExecutor {
   private async checks(project: ExecutorProject, sha: string, query: JobRun['query']): Promise<{ pending: string[]; failed: string[]; unclear: string[] }> {
     const pending: string[] = [], failed: string[] = [], unclear: string[] = [];
     if (!project.requiredChecks?.length) return { pending, failed, unclear };
-    const refused = (e: unknown) => { if (e instanceof GitHubError && e.status === 403) return undefined; throw e; };
+    const refused = (e: unknown) => { if (e instanceof GitHubError && e.status === 403 && !e.retryAt) return undefined; throw e; };
     // GitHub gives personal access tokens no right to read check runs; the jobs behind them carry the same names.
     const runs: any[] | undefined = await query('GET', '/commits/' + sha + '/check-runs?per_page=100&filter=latest').then(r => r.check_runs || [], refused)
       ?? await this.actionJobs(sha, query).catch(refused);
