@@ -16,6 +16,7 @@ import { readStartRequests, removeStartRequest, StartRequest } from './startRequ
 import { JobWorkspace, RunAs, runCommand } from './workspace';
 
 export interface ExecutorDependencies {
+  freeBytes?: () => number;
   request?: GitHubRequest;
   /** Git remote for a repository. Replaced in tests. */
   remote?: (repository: string) => string;
@@ -23,6 +24,8 @@ export interface ExecutorDependencies {
 }
 const HEARTBEAT_MS = 30000;
 const MAX_SESSIONS = 20;
+/** A full disk would also stop the job records, so local sessions stop starting before that. */
+const MIN_FREE_BYTES = 700 * 2 ** 20;
 const MAX_REVIEW_DIFF = 300000;
 const WAIT_MINUTES = 10;
 /** Dashboard agents served by the older one-file lane; taking them here would run a ticket twice. */
@@ -75,7 +78,7 @@ export class TicketExecutor {
     fs.writeSync(this.lock, process.pid + ' ' + (processStart(process.pid) || ''));
     for (const job of this.store.list().jobs) {
       // Work from failed and blocked jobs stays available for inspection for two weeks.
-      if (isTerminal(job) && Date.now() - Date.parse(job.updatedAt) > 14 * 24 * 3600000) fs.rmSync(path.join(this.config.workRoot, job.id), { recursive: true, force: true });
+      if (job.state === 'completed' || isTerminal(job) && Date.now() - Date.parse(job.updatedAt) > 14 * 24 * 3600000) fs.rmSync(path.join(this.config.workRoot, job.id), { recursive: true, force: true });
       let changed = false;
       for (const session of job.sessions.filter(s => s.state === 'running')) {
         if (session.pid && session.processStart && processStart(session.pid) === session.processStart) killGroup(session.pid);
@@ -162,7 +165,10 @@ export class TicketExecutor {
       const open = jobs.find(j => !isTerminal(j) && key(j.repository, j.ticketPath) === ticketKey);
       if (open) { this.reassign(open, a, requestIds.get(ticketKey)!); continue; }
       const last = jobs.filter(j => key(j.repository, j.ticketPath) === ticketKey).pop();
-      if (last && this.hasWork(last) && this.store.reopen(last, requestIds.get(ticketKey)!, a.value === 'orchestrator' ? 'auto' : a.value)) continue;
+      if (last && this.hasWork(last)) {
+        const notes = (comments.get(ticketKey) || []).filter(c => c.requestedAt > last.updatedAt && !last.requestIds.includes(c.id));
+        if (this.store.reopen(last, [...requestIds.get(ticketKey)!, ...notes.map(c => c.id)], a.value === 'orchestrator' ? 'auto' : a.value, notes.map(c => c.value))) continue;
+      }
       const row = boards.find(b => b.repository?.toLowerCase() === a.repository.toLowerCase())?.tickets?.find(t => key(a.repository, t.ticketPath) === ticketKey);
       const base = path.posix.basename(a.ticketPath, '.md');
       this.store.create({
@@ -241,8 +247,8 @@ export class TicketExecutor {
         this.dependencies.remote?.(project.repository) || 'https://github.com/' + project.repository + '.git', token,
         this.config.commitAuthor || { name: 'Factory executor', email: 'factory-executor@localhost' });
       const run = new JobRun(job, project, workspace, query);
-      if (job.state === 'needs-owner') { await this.followPullRequest(run); this.tidy(run); return; }
-      while (!isTerminal(job) && job.next !== 'ci') {
+      const waiting = job.state === 'needs-owner';
+      while (!waiting && !isTerminal(job) && job.next !== 'ci') {
         if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
         if (job.next === 'implement') await this.implement(run);
         else if (job.next === 'verify') await this.verify(run);
@@ -316,6 +322,12 @@ export class TicketExecutor {
   private readonly readings: LastReadings = new Map();
   private capacity(p: SessionProvider) { return checkCapacity(this.config.capacityFile, p, this.config.capacityMaxAgeMinutes ?? 30, Date.now(), this.readings); }
 
+  /** Work of the last local session that is only in the work tree. A failed session's work is not continued. */
+  private unsaved(job: TicketJob): boolean {
+    const last = [...job.sessions].reverse().find(s => s.role === 'implementation');
+    return !!job.workTree && !job.mergeParent && !!last && last.state !== 'failed' && (job.unsaved ?? last.state === 'interrupted')
+      && fs.existsSync(path.join(this.config.workRoot, job.id, 'work'));
+  }
   private implementer(job: TicketJob, project: ExecutorProject): SessionProvider {
     const all = this.candidates(project), chosen = job.requestedAgent === 'auto' ? undefined : all.find(p => p.id === job.requestedAgent);
     const available = (except?: string) => all.find(p => p.id !== except && this.capacity(p).allowed);
@@ -332,7 +344,9 @@ export class TicketExecutor {
     }
     const current = all.find(p => p.id === job.provider);
     if (current && this.capacity(current).allowed) return current;
-    return available() || pause('No approved agent has confirmed included usage. ' + all.map(p => p.id + ': ' + this.capacity(p).reason).join(' '));
+    // A cloud agent cannot see files that are only here.
+    const next = this.unsaved(job) ? all.find(p => p.kind !== 'devin-cloud' && this.capacity(p).allowed) : available();
+    return next || pause('No approved agent has confirmed included usage. ' + all.map(p => p.id + ': ' + this.capacity(p).reason).join(' '));
   }
   /** A different provider reviews when one is available; otherwise a new session of the same one. */
   private reviewer(job: TicketJob, project: ExecutorProject): SessionProvider {
@@ -353,6 +367,7 @@ export class TicketExecutor {
     if (local) await this.takeSlot(role === 'review');
     try {
       if (this.abort.signal.aborted) throw new Stop('interrupted', 'The executor stopped. It will continue from the last saved step.');
+      if (local && this.freeBytes() < MIN_FREE_BYTES) throw new Stop('paused', 'The disk is almost full, so no new session starts. Less than ' + MIN_FREE_BYTES / 2 ** 20 + ' MB is free.', WAIT_MINUTES);
       const usageBefore = this.capacity(provider);
       if (!usageBefore.allowed) throw new Stop('paused', provider.id + ' is paused: ' + usageBefore.reason, WAIT_MINUTES);
       const now = new Date().toISOString();
@@ -387,6 +402,11 @@ export class TicketExecutor {
       if (again) throw new Stop('interrupted', 'The session was cut off: ' + result.error + ' It will be tried again.', job.cutOffs * 2);
       return { result, record };
     } finally { if (local) this.freeSlot(); release(); }
+  }
+  private freeBytes(): number {
+    if (this.dependencies.freeBytes) return this.dependencies.freeBytes();
+    const s = fs.statfsSync(this.config.workRoot);
+    return s.bavail * s.bsize;
   }
   /** Reviews go first, so that finished work reaches its pull request before new work starts. */
   private async takeSlot(first: boolean): Promise<void> {
@@ -432,12 +452,17 @@ export class TicketExecutor {
     const resume = previous?.provider === provider.id && previous.sessionId && previous.state !== 'failed' ? previous.sessionId : undefined;
     const cloud = provider.kind === 'devin-cloud';
     const keep = !cloud && !!resume && job.workTree === provider.id && fs.existsSync(workspace.tree('work'));
+    const takeOver = !cloud && !keep && this.unsaved(job);
     let conflicts: string[] = [];
     if (job.mergeParent) {
       conflicts = workspace.mergeBase(job.headSha!, job.mergeParent, project.ticketRoot, owner);
       prompt.feedback = 'The default branch changed the same code. Resolve the conflict markers in these files, keeping both intentions:\n' + conflicts.join('\n') + (job.feedback ? '\n\n' + job.feedback : '');
     } else if (!keep && !cloud) {
-      const tree = workspace.materialize(job.headSha || base, 'work', owner);
+      const tree = takeOver ? workspace.tree('work') : workspace.materialize(job.headSha || base, 'work', owner);
+      if (takeOver) {
+        workspace.handOver(tree, owner);
+        prompt.feedback = 'Another agent left unfinished, unreviewed work in the current directory. Check it against the ticket and complete it.' + (job.feedback ? '\n\n' + job.feedback : '');
+      }
       await this.commands(job, project, 'setup', tree, owner);
     }
     if (cloud && !job.headSha) {
@@ -457,6 +482,7 @@ export class TicketExecutor {
       text = cloudPrompt(prompt, { repository: project.repository, branch: job.cloudBranch, from, baseBranch: job.baseBranch!, merge: job.mergeParent }, !!resume);
     }
     job.workTree = cloud ? undefined : provider.id;
+    job.unsaved = !cloud;
     const { result, record } = await this.session(job, provider, 'implementation', workspace.tree('work'), text, resume);
     job.attempts++;
     if (!result.ok) {
@@ -530,6 +556,7 @@ export class TicketExecutor {
     const added = [...workspace.diff(base, made.sha, project.ticketRoot).split('\n').filter(l => l.startsWith('+')), ...tickets.map(f => workspace.read(made.sha, f))].join('\n');
     if (secretLike(added)) throw new Stop('blocked', 'The change appears to contain a secret. Nothing was pushed.');
     job.headSha = made.sha;
+    job.unsaved = false;
     job.mergeSummary = summary;
     delete job.mergeParent;
     delete job.verification;

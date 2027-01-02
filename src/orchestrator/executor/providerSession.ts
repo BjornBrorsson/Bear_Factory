@@ -1,5 +1,6 @@
 import * as cp from 'child_process';
 import * as fs from 'fs';
+import { randomUUID } from 'crypto';
 import type { SessionUsage } from './jobStore';
 import { AcpReader } from './acpSession';
 import { ProviderKind, SESSION_ID, SessionEventReader } from './sessionEvents';
@@ -41,7 +42,7 @@ export type SessionAccess = 'write' | 'read-only';
 export interface SessionRequest { provider: SessionProvider; cwd: string; prompt: string; access: SessionAccess; resumeSessionId?: string; repository?: string; }
 export interface SessionProgress { sessionId: string | null; lastMessage?: string; usage?: SessionUsage; }
 export interface SessionResult extends SessionProgress { ok: boolean; text: string; error?: string; limitReached: boolean;
-  /** The process was killed from outside or the line to a cloud session broke. Says nothing about the agent's work; the session itself can go on. */
+  /** The process was killed from outside, the time limit ended, or the line to a cloud session broke. Says nothing about the agent's work; the session itself can go on. */
   cutOff?: boolean; }
 
 /** Names that cannot carry an API key or change how the CLI is billed. */
@@ -87,6 +88,21 @@ export function processStart(pid: number): string | undefined {
 }
 export function killGroup(pid: number): void { try { process.kill(-pid, 'SIGKILL'); } catch { /* Already gone. */ } }
 
+const RUN_MARK = 'FACTORY_RUN';
+/** Marks everything that one session or command starts, so that it can be found again at the end. */
+export function runMark(): NodeJS.ProcessEnv { return { [RUN_MARK]: randomUUID() }; }
+/**
+ * Ends the marked processes that left their process group, such as a test started in the background.
+ * Runs as the account that started them, because only that account can read their environment.
+ */
+export function killLeftovers(mark: NodeJS.ProcessEnv, as: { uid?: number; gid?: number }): void {
+  if (process.platform !== 'linux') return;
+  const script = 'for n in 1 2 3; do p=$(grep -lzxF "$1" /proc/[0-9]*/environ 2>/dev/null | cut -d/ -f3); [ -n "$p" ] || exit 0; kill -9 $p 2>/dev/null; done';
+  cp.spawnSync('/bin/sh', ['-c', script, 'sh', RUN_MARK + '=' + mark[RUN_MARK]], {
+    cwd: '/', env: { PATH: '/usr/bin:/bin' }, stdio: 'ignore', timeout: 20000, ...(as.uid === undefined ? {} : { uid: as.uid, gid: as.gid })
+  });
+}
+
 /** Clean environment: no executor secrets and no API keys that could switch the CLI to paid billing. */
 export function runnerEnvironment(home: string, searchPath?: string): NodeJS.ProcessEnv {
   return { HOME: home, PATH: searchPath || home + '/.local/bin:/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', CI: 'true' };
@@ -99,8 +115,9 @@ export function runProviderSession(request: SessionRequest, onStart: (pid: numbe
     let settled = false, timedOut = false, aborted = false, buffer = '', stderr = '';
     const progress = (): SessionProgress => ({ sessionId: reader.sessionId, lastMessage: reader.text.slice(0, 2000) || undefined, usage: reader.usage });
     const [executable, args] = confinedCommand(provider, request.access, request.cwd, sessionArgs(provider, request.access, request.resumeSessionId));
+    const mark = runMark();
     const child = cp.spawn(executable, args, {
-      cwd: request.cwd, env: { ...runnerEnvironment(provider.home, provider.path), ...provider.environment }, stdio: ['pipe', 'pipe', 'pipe'], detached: true,
+      cwd: request.cwd, env: { ...runnerEnvironment(provider.home, provider.path), ...provider.environment, ...mark }, stdio: ['pipe', 'pipe', 'pipe'], detached: true,
       ...(provider.uid === undefined ? {} : { uid: provider.uid, gid: provider.gid })
     });
     const kill = () => { if (child.pid) killGroup(child.pid); };
@@ -132,17 +149,18 @@ export function runProviderSession(request: SessionRequest, onStart: (pid: numbe
       clearTimeout(closing);
       signal?.removeEventListener('abort', abort);
       if (buffer) receive(buffer);
-      kill(); // Nothing the agent left running may touch the workspace while it is being checked.
+      kill();
+      killLeftovers(mark, provider); // Nothing the agent left running may touch the workspace while it is being checked.
       let error = spawnError || reader.error;
       if (aborted) error = 'The executor stopped while the session was running.';
       else if (timedOut) error = 'The session exceeded its time limit.';
       else if (!error && code !== 0 && !(acp?.finished)) error = 'The provider CLI exited with code ' + code + '. ' + stderr.trim().slice(-500);
       else if (!error && !reader.finished) error = 'The provider CLI ended without reporting a completed turn.';
       else if (!error && !reader.sessionId) error = 'The provider did not report a session ID.';
-      const killed = !!signalName && !stopping && !reader.error && !reader.finished;
+      const killed = !!signalName && !stopping && !timedOut && !aborted && !reader.error && !reader.finished;
       const lineLost = provider.kind === 'devin-cloud' && !!reader.sessionId && /connection (?:was )?(?:lost|closed|reset)|closed by server/i.test(reader.error || '');
       if (killed) error = 'The provider CLI was stopped by ' + signalName + ', for example because memory ran out.';
-      resolve({ ...progress(), ok: !error, text: reader.text, error, limitReached: reader.limitReached, cutOff: !aborted && !timedOut && !reader.limitReached && (killed || lineLost) });
+      resolve({ ...progress(), ok: !error, text: reader.text, error, limitReached: reader.limitReached, cutOff: !aborted && !reader.limitReached && (timedOut || killed || lineLost) });
     };
     child.once('error', e => finish(null, 'The provider CLI could not start: ' + e.message));
     child.once('close', (code, signalName) => finish(code, undefined, signalName));

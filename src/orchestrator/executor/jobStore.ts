@@ -69,6 +69,8 @@ export interface TicketJob {
   cutOffs?: number;
   /** Provider whose account owns the current work tree. */
   workTree?: string;
+  /** The work tree may hold work of a session that no commit has yet. */
+  unsaved?: boolean;
   mergeSummary?: string;
   /** Branch a cloud session pushes to, and the commit it was given to start from. */
   cloudBranch?: string;
@@ -157,11 +159,16 @@ export class TicketJobStore {
     return true;
   }
   /** Puts an ended job back to work with everything it has, for a new assignment. */
-  public reopen(job: TicketJob, requestIds: string[], requestedAgent: string): boolean {
+  public reopen(job: TicketJob, requestIds: string[], requestedAgent: string, ownerNotes: string[] = []): boolean {
     if (job.state !== 'failed' && job.state !== 'blocked' || !this.claim(job)) return false;
     if (job.state === 'blocked') job.feedback = (job.feedback ? job.feedback + '\n\n' : '') + 'The work stopped earlier with this message: ' + job.message +
       '\nThe ticket has been assigned again since then. Check whether the obstacle remains, and finish the work if it does not. New ticket files that you add are part of the change.';
     Object.assign(job, { requestedAgent, attempts: 0, errors: 0, reviewFailures: 0, cutOffs: 0, requestIds: [...new Set([...job.requestIds, ...requestIds])] });
+    // Comments on the ticket since the job ended, such as the answer to what stopped it. They come first, because long feedback is cut at the end.
+    if (ownerNotes.length) {
+      job.feedback = 'The owner wrote since then:\n' + ownerNotes.join('\n\n') + (job.feedback ? '\n\n' + job.feedback : '');
+      job.next = 'implement';
+    }
     // The checks decide again whether an earlier review still covers the change.
     if (job.next === 'publish') job.next = 'verify';
     delete job.recommendedProvider;

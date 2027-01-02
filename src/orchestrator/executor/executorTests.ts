@@ -1,5 +1,5 @@
 import { checkCapacity, rememberReadings } from './capacityGate';
-import { takenIds, workLogText } from './ticketChange';
+import { dependencyIds, takenIds, workLogText } from './ticketChange';
 import * as assert from 'node:assert/strict';
 import * as cp from 'child_process';
 import * as fs from 'fs';
@@ -27,6 +27,7 @@ const dir=path.dirname(process.argv[1]),args=process.argv.slice(2),codex=path.ba
 const plan=path.join(dir,'plan.json'),steps=JSON.parse(fs.readFileSync(plan,'utf8')),step=steps.shift()||{};
 fs.writeFileSync(plan,JSON.stringify(steps));
 const prompt=fs.readFileSync(0,'utf8');
+if(step.leave){const c=cp.spawn('sleep',['300'],{detached:true,stdio:'ignore'});c.unref();fs.writeFileSync(step.leave,String(c.pid));}
 const at=args.indexOf(codex?'resume':'--resume'),id=at>=0?args[at+1]:(codex?'thread-':'session-')+Math.random().toString(16).slice(2,12);
 fs.appendFileSync(path.join(dir,'calls.jsonl'),JSON.stringify({codex,args,prompt,id,cwd:process.cwd(),env:Object.keys(process.env),files:fs.readdirSync('.'),uid:process.getuid(),seesGit:(()=>{try{fs.readdirSync('../git');return true}catch{return false}})()})+'\\n');
 const out=e=>console.log(JSON.stringify(e));
@@ -97,6 +98,7 @@ class World {
   public denied: string[] = [];
   /** When set, GitHub's request limit is used up until then. */
   public limitedUntil?: number;
+  public freeBytes = 2 ** 40;
   public checks: any[] = [];
   public mergeableState = 'clean';
   public repository: any = { id: 42, full_name: 'example/demo', private: true, default_branch: 'main' };
@@ -163,6 +165,7 @@ class World {
   public executor(): TicketExecutor {
     return new TicketExecutor(this.config, {
       remote: () => this.remote,
+      freeBytes: () => this.freeBytes,
       log: text => this.logs.push(text),
       request: async (_repository, token, method, suffix, body: any) => {
         assert.equal(token, 'synthetic-token');
@@ -312,6 +315,35 @@ inWorld('a usage limit during a session pauses and later resumes that session', 
   assert.equal(job.state, 'completed', job.message);
   assert.equal(w.calls()[1].id, w.calls()[0].id);
 });
+inWorld('no local session starts on a full disk', basic, async w => {
+  w.action('assign', 'codex', PATH);
+  w.freeBytes = 100 * 2 ** 20;
+  let job = await w.run();
+  assert.deepEqual([job.state, job.attempts, job.sessions.length], ['paused', 0, 0], job.message);
+  assert.match(job.message, /disk is almost full/);
+  w.freeBytes = 2 ** 40;
+  w.plan(FIX, APPROVE);
+  job = await w.run();
+  assert.equal(job.state, 'completed', job.message);
+});
+inWorld('another agent takes over the work that no commit has yet', basic, async w => {
+  w.config.claimUnroutedAuto = true;
+  w.connect('cloud', 'devin-cloud');
+  w.config.projects[0].providers = ['codex', 'cloud', 'claude-code'];
+  w.action('assign', 'auto', PATH);
+  w.plan({ limit: true, write: { 'value.txt': '2\n', 'half.txt': 'x\n' } });
+  const first = await w.run();
+  assert.deepEqual([first.state, first.provider, first.unsaved], ['paused', 'codex', true], first.message);
+  w.capacity.Codex = 99;
+  w.writeCapacity();
+  w.plan({}, APPROVE);
+  const job = await w.run();
+  assert.equal(job.state, 'completed', job.message);
+  const c = w.calls();
+  assert.equal(job.sessions[1].provider, 'claude-code'); // Not the cloud agent, which cannot see these files.
+  assert.ok(c[1].files.includes('half.txt') && c[1].prompt.includes('Another agent left unfinished'));
+  assert.deepEqual([w.git('show', 'main:value.txt'), w.git('show', 'main:half.txt')], ['2', 'x']);
+});
 inWorld('an owner question waits and the answer continues the work', basic, async w => {
   w.action('assign', 'codex', PATH);
   w.plan({ answer: { status: 'needs-owner', question: 'Two or three?' } });
@@ -352,6 +384,16 @@ inWorld('dependencies must be completed first', { [PATH]: ticket('DEM-2', 'Set t
   assert.equal(job.state, 'paused');
   assert.match(job.message, /DEM-3/);
   assert.ok(!job.message.includes('DEM-1'));
+});
+inWorld('a dependency field that says none does not hold a ticket back', { [PATH]: ticket('DEM-2', 'Set the value', '', '| **Depends On** | — (three.js is already in site/lib, see DEM-9) |\n') }, async w => {
+  const ids = (field: string) => dependencyIds(field.split(',').map(s => s.trim()));
+  for (const none of ['', '—', '-', 'None', 'none yet', 'Ingen', 'N/A', '— (a, b)', '– inget kvar']) assert.deepEqual(ids(none), [], none);
+  assert.deepEqual(ids('DEM-1 (first), DEM-3 and DEM-4; A-B-12'), ['DEM-1', 'DEM-3', 'DEM-4', 'A-B-12']);
+  assert.deepEqual(ids('T0, the new login page'), ['T0', 'the new login page']);
+  w.action('assign', 'codex', PATH);
+  w.plan(FIX, APPROVE);
+  const job = await w.run();
+  assert.equal(job.state, 'completed', job.message);
 });
 inWorld('a CI-only project merges on its required checks', basic, async w => {
   Object.assign(w.config.projects[0], { verify: undefined, requiredChecks: ['build'] });
@@ -585,17 +627,36 @@ inWorld('a job that its agent blocked continues with its unsaved work, one that 
   w.plan(FIX, { answer: { approved: false, findings: ['Say why it is two.'] } }, { write: { 'why.txt': 'x\n' }, answer: { status: 'blocked', summary: 'No way forward.' } });
   const blocked = await w.run();
   assert.deepEqual([blocked.state, blocked.message], ['blocked', 'No way forward.']);
+  await new Promise(r => setTimeout(r, 5));
+  w.action('comment', 'Use the second door.', PATH);
   w.action('assign', 'codex', PATH);
   w.plan({ write: { '.github/workflows/x.yml': 'x\n' } });
   const refused = await w.run();
   assert.deepEqual([refused.id, refused.state, w.jobs().length], [first, 'blocked', 1], refused.message);
   const c = w.calls();
-  assert.ok(c[3].id === c[0].id && c[3].prompt.includes('Say why it is two.') && c[3].prompt.includes('No way forward.'));
+  assert.ok(c[3].id === c[0].id && c[3].prompt.includes('Say why it is two.') && c[3].prompt.includes('No way forward.') && c[3].prompt.includes('The owner wrote since then:\nUse the second door.'));
   assert.equal(fs.readFileSync(path.join(w.config.workRoot, first, 'work', 'why.txt'), 'utf8'), 'x\n');
   w.action('assign', 'codex', PATH);
   w.plan(FIX, APPROVE);
   await w.run();
   assert.equal(w.jobs().length, 2);
+});
+inWorld('a session that exceeds its time limit continues with its work, and nothing it started stays behind', basic, async w => {
+  w.action('assign', 'codex', PATH);
+  for (const p of w.config.providers) p.timeoutMinutes = 0.03;
+  w.plan({ write: { 'value.txt': '2\n' }, leave: 'pid.txt', hang: true });
+  const stopped = await w.run();
+  assert.deepEqual([stopped.state, stopped.attempts, stopped.cutOffs], ['interrupted', 0, 1], stopped.message);
+  assert.match(stopped.message, /time limit/);
+  const tree = path.join(w.config.workRoot, stopped.id, 'work'), pid = Number(fs.readFileSync(path.join(tree, 'pid.txt'), 'utf8'));
+  for (let i = 0; i < 40 && processStart(pid); i++) await new Promise(r => setTimeout(r, 50));
+  assert.equal(processStart(pid), undefined);
+  assert.equal(fs.readFileSync(path.join(tree, 'value.txt'), 'utf8'), '2\n');
+  for (const p of w.config.providers) p.timeoutMinutes = 1;
+  w.plan({}, APPROVE);
+  assert.equal((await w.run()).state, 'completed');
+  const c = w.calls();
+  assert.equal(c[1].id, c[0].id);
 });
 inWorld('a used-up GitHub request limit is waited out and never counts as an error', basic, async w => {
   const headers = (h: Record<string, string>) => new Headers(h), now = 1_800_000_000_000;
@@ -618,8 +679,10 @@ inWorld('a used-up GitHub request limit is waited out and never counts as an err
   job = await w.run();
   assert.deepEqual([job.state, job.errors || 0, job.notBefore], ['needs-owner', 0, new Date(until + 10000).toISOString()]);
   w.limitedUntil = undefined;
+  assert.ok(fs.existsSync(path.join(w.config.workRoot, job.id)));
   w.pulls[0].merged = true;
   assert.equal((await w.run()).state, 'completed');
+  assert.ok(!fs.existsSync(path.join(w.config.workRoot, job.id))); // Merged by the owner: the workspace is not needed any more.
 });
 inWorld('a killed process continues in its session, but not for ever', basic, async w => {
   w.action('assign', 'codex', PATH);

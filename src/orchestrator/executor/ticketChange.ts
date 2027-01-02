@@ -16,10 +16,21 @@ export function findTicket(files: string[], root: string, ticketPath: string, re
   const markdown = read(file), column = columnOf(file, root);
   return { path: file, column, markdown, ticket: TicketParser.parse('/' + file, markdown, '/' + root, column, null) };
 }
+/** The ticket IDs in a dependency field, without comments and without words or dashes that mean "none". */
+export function dependencyIds(dependsOn: string[]): string[] {
+  // Commas inside a comment have split it, so put the field together before the comments are taken out.
+  return dependsOn.join(', ').replace(/\([^()]*\)/g, ' ').split(/[,;]/).map(e => e.trim()).flatMap(entry => {
+    if (!/[\p{L}\p{N}]/u.test(entry)) return [];
+    if (!/\s/.test(entry) && !/^(?:none|n\/a|ingen|inga|inget)\.?$/i.test(entry)) return [entry];
+    const ids = entry.match(/\b[a-z][a-z0-9]*(?:-[a-z0-9]+)*-\d+\b/gi);
+    // Wording without an ID that does not clearly say "none" still holds the ticket back.
+    return ids || (/^(?:[\u2013\u2014]|(?:none|n\/a|ingen|inga|inget)(?![\p{L}\p{N}]))/iu.test(entry) ? [] : [entry]);
+  });
+}
 /** Dependencies that are not in a completed column. Unknown IDs count as unfinished. */
 export function unfinishedDependencies(dependsOn: string[], files: string[], root: string): string[] {
   const finished = files.filter(f => COMPLETED.test(columnOf(f, root))).map(f => path.posix.basename(f).toLowerCase());
-  return dependsOn.filter(id => {
+  return dependencyIds(dependsOn).filter(id => {
     const key = id.toLowerCase();
     return !finished.some(name => name.startsWith(key) && !/[a-z0-9]/.test(name[key.length] || ''));
   });
