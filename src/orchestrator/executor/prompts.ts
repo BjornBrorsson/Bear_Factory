@@ -30,7 +30,7 @@ export function cloudPrompt(input: PromptInput, work: CloudWork, resumed: boolea
   const branch = [
     'Repository: ' + work.repository + '. Fetch and check out the existing branch ' + work.branch + '. It starts at commit ' + work.from + ' and holds the current state of the work. Bring over anything you have not pushed yet.',
     ...(work.merge ? ['Merge commit ' + work.merge + ' from ' + work.baseBranch + ' into it and resolve the conflicts, keeping both intentions.'] : []),
-    'Commit to that branch and push it to the same name, without force. Do not open a pull request, do not push to any other branch and do not merge into ' + work.baseBranch + '. The executor tests and reviews your branch and opens the pull request.',
+    'Commit to that branch and push it to the same name, without force. Push after each finished part, because work that is not pushed can be lost if the connection breaks. Do not open a pull request, do not push to any other branch and do not merge into ' + work.baseBranch + '. The executor tests and reviews your branch and opens the pull request.',
     'Do not publish, deploy, buy anything or change credentials. ' + BOARD, ''
   ];
   if (resumed && input.feedback) branch.push('If only your summary needs a correction, push nothing and give the complete corrected summary.', '');
